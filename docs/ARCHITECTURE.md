@@ -281,6 +281,20 @@ each query's sum. **`CTRL.nparam`** takes the parameters by output row n
 (N_ROWS rows) instead of by m, and **`CTRL.sat16`** saturates at ±32767.
 With both, an int16-input job normalises P^T into P: out[q][key] =
 round(p · i_q / 2^16), i_q = (2^31 − 2^16) / sum_q, the CPU's formula.
+The sums RAM is a block RAM with a registered read.
+
+Two more jobs have CAPS bit 20. **`CTRL.hlerp`** (a requantisation job)
+does the horizontal step of the bilinear interpolation for one output row.
+Its parameter table has one row per output pixel: the two source pixels
+and the weight w (0..256). It loads the source row into the tile RAM and
+writes a + ((b − a) · w >> 8) for each channel. **`CTRL.vadd`** (with
+`CTRL.lerp`) adds two int16 tensors with one multiplier and one shift
+each, rounds, saturates to 14 bits and reports the maximum in RQ_AMAX.
+
+The parameter RAMs (`pm_mult`, `pm_shift`, `pm_bias`) have exactly one
+write port each, for the table load and the derived parameters. With two
+write processes, Vivado built true dual-port RAMs that did not match the
+simulation on the board (entry 0 was wrong).
 
 The add needs the output scale of *h* before any *h* exists. Per row,
 requantisation is non-decreasing in the accumulator, so the row's largest

@@ -190,6 +190,16 @@
           desc: "Requantisation job: saturate at +-32767 instead of +-8191 (not with CTRL.lut or CTRL.add)."
         }
         {
+          bits: 28
+          name: "hlerp"
+          desc: "With requant: a horizontal interpolation instead. The table (P_ADDR, M_LEN rows of 3 words: x0 | x1 << 16, unused, w) is loaded, then N_ROWS source pixels of K_LEN int16 channels (A_ADDR, A_STRIDE) as tile rows; output pixel j (C_ADDR + j*C_STRIDE) is, per int16 lane, a + (((b - a) * w) >> 8) with a from pixel x0, b from pixel x1. Present when CAPS bit 20 is set."
+        }
+        {
+          bits: 29
+          name: "vadd"
+          desc: "With lerp: a vector add instead. The two rows a (A_ADDR) and b (A_ADDR + A_STRIDE) of K_LEN int16; word j of the output at C_ADDR + 4j is, per lane, sat14(round(a * ADD_MULT_X / 2^ADD_SHIFT[5:0]) + round(b * ADD_MULT_H / 2^ADD_SHIFT[13:8])), the requantisation's add epilogue. RQ_AMAX is the largest |out|. Present when CAPS bit 20 is set."
+        }
+        {
           bits: 2
           name: "gather"
           desc: "GEMM job only: 1 - the A tile is gathered from an NHWC int16 image as im2col would lay it out (G_ADDR, G_GEOM, G_CHAN, G_CONV, G_START), instead of read from A_ADDR. K_LEN must equal kpos_count * C. C must be even."

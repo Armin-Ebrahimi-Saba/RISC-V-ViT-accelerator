@@ -196,8 +196,8 @@ if __name__ == "__main__":
               "transpose", "layernorm", "softmax norm"]
         by_site = {}
         for d, v in sub:
-            if d >= 0x1000:                     # block idle by the job's call site
-                by_site[d] = by_site.get(d, 0) + v
+            if d >= 0x1000000:                  # block idle by the job's call site
+                by_site[d - 0x1000000] = by_site.get(d - 0x1000000, 0) + v
                 continue
             if d >= 300:
                 print("  block idle before %-17s %8.1f Mcycles" % (kn[d - 300], v / 1e6))

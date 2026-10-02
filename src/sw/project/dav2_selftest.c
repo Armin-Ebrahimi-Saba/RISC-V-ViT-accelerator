@@ -17,7 +17,7 @@
 
 #include <stdio.h>
 
-static uint8_t selftest_arena[32768];
+/* the arena and the weight buffer: the boot pool (dav2_ops.c) */
 
 /* xorshift32: same sequence everywhere, no library dependency */
 static uint32_t rng_state;
@@ -75,9 +75,9 @@ uint32_t dav2_selftest(void)
 {
     uint32_t h = 2166136261u;
     rng_state = 0x12345678u;
-    dav2_arena_init(selftest_arena, sizeof(selftest_arena));
+    dav2_arena_init(dav2_boot_pool, 32768);
 
-    static int8_t wbuf[64 * 72];
+    int8_t *const wbuf = (int8_t *)(dav2_boot_pool + 32768);     /* 64 x 72 */
     static dav2_xf_t sbuf[64], bbuf[64];
 
     /* --- GEMM: the kernel that dominates the whole network ------------- */

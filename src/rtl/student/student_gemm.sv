@@ -154,7 +154,7 @@ module student_gemm #(
   logic [31:0] cycles_q;        // cycle counter, running while busy_q, for CYCLES
 
   assign hw2reg.status.d = {err_q, done_q, busy_q};        // STATUS register readback
-  assign hw2reg.caps.d   = {8'd255, 3'b111, 13'(KMAX), 8'(NROWS)};   // CAPS: what this instance supports
+  assign hw2reg.caps.d   = {8'd255, 4'b1111, 12'(KMAX), 8'(NROWS)};   // CAPS: what this instance supports
   assign hw2reg.cycles.d = cycles_q;                       // CYCLES register readback
 
   logic start_strobe, start_requant, start_gather;
@@ -190,6 +190,10 @@ module student_gemm #(
   logic start_ln, start_lnb;
   logic start_rng, start_rng_load, start_dpar;
   logic start_msums, start_nparam, start_sat16;
+  logic start_hlerp;
+  logic start_vadd;
+  assign start_vadd   = reg2hw.ctrl.vadd.q;      // with lerp: a vector add
+  assign start_hlerp  = reg2hw.ctrl.hlerp.q;     // requant type: horizontal interpolation
   assign start_msums  = reg2hw.ctrl.msums.q;     // requant: column sums to S_ADDR
   assign start_nparam = reg2hw.ctrl.nparam.q;    // requant: parameters per output row n
   assign start_sat16  = reg2hw.ctrl.sat16.q;     // requant: saturate at +-32767
@@ -255,6 +259,14 @@ module student_gemm #(
   logic [11:0]    ln_cnt_q;                  // gamma / beta load: channel
   logic           rng_q, rngl_q, dpar_q;     // CTRL.rng, rng_load, dpar
   logic           msums_q, nparam_q, sat16_q; // CTRL.msums, nparam, sat16
+  logic           hlerp_q;                   // CTRL.hlerp
+  logic           vadd_q, va_done, va_push;  // CTRL.vadd: the job, finished, a word
+  logic [AW-1:0]  va_c_q;                    // VA_OUT: the word read
+  logic [31:0]    va_optr_q, va_o5;
+  logic signed [15:0] va_m5, va_n5;          // the two lanes, for RQ_AMAX
+  logic           hl_done, hl_push;          // HL_OUT: finished, a word to queue
+  logic [AW-1:0]  hl_j_q, hl_c_q;            // HL_OUT: output pixel, word
+  logic [31:0]    hl_optr_q, hl_o3;
   logic [AW-1:0]  rq_pcnt;                   // parameter rows of the job
   logic           rng_ld_done, rng_busy, dp_done;
   logic           rng_hasb_q;                // the table has biases
@@ -289,7 +301,9 @@ module student_gemm #(
     LN_P2,        // LayerNorm B: the output, row by row
     RNG_LOAD_S,   // GEMM with rng_load: scales -> table S
     RNG_LOAD_B,   // ... biases -> table B
-    RQ_DPAR       // requant with dpar: parameters derived from the table
+    RQ_DPAR,      // requant with dpar: parameters derived from the table
+    HL_OUT,       // horizontal interpolation: the output pixels
+    VA_OUT        // vector add: the output words
   } state_e;
 
   state_e state_q, state_d;  // state_q: current state (registered); state_d: next state
@@ -357,11 +371,14 @@ module student_gemm #(
   logic [11:0]    os_t_q, os_nw;         // RQ_STATS: word written, words owed
   logic           ms_ok_q;               // RQ_STATS with CTRL.msums: the word is read
   logic           os_busy;               // row sums still in their pipeline
-  assign wr_req  = (state_q == RQ_OUT || state_q == LN_P2) ? rq_wr_req : (state_q == RQ_STATS) ? os_wr_req
+  assign wr_req  = (state_q == RQ_OUT || state_q == LN_P2 || state_q == HL_OUT
+                  || state_q == VA_OUT) ? rq_wr_req : (state_q == RQ_STATS) ? os_wr_req
                  : (state_q == ST_LERP) ? lp_wr_req : drain_wr_req;
-  assign wr_addr = (state_q == RQ_OUT || state_q == LN_P2) ? rq_wr_addr : (state_q == RQ_STATS) ? os_wr_addr
+  assign wr_addr = (state_q == RQ_OUT || state_q == LN_P2 || state_q == HL_OUT
+                  || state_q == VA_OUT) ? rq_wr_addr : (state_q == RQ_STATS) ? os_wr_addr
                  : (state_q == ST_LERP) ? lp_wr_addr : drain_wr_addr;
-  assign wr_data = (state_q == RQ_OUT || state_q == LN_P2) ? rq_wr_data : (state_q == RQ_STATS) ? os_wr_data
+  assign wr_data = (state_q == RQ_OUT || state_q == LN_P2 || state_q == HL_OUT
+                  || state_q == VA_OUT) ? rq_wr_data : (state_q == RQ_STATS) ? os_wr_data
                  : (state_q == ST_LERP) ? lp_wr_data : drain_wr_data;
   logic [CW-1:0] wr_out_q;      // writes issued without an ack yet
   logic [SW-1:0] wr_src_q;      // a_source to tag the next write with (cycles through OUTSTANDING slots)
@@ -662,6 +679,8 @@ module student_gemm #(
   logic [AW-1:0] rq_xaddr_q;
   logic [AW:0]   lp_j_q;           // ST_LERP: the output word
   assign a_rd_addr = (state_q == LN_P1 || state_q == LN_P2) ? ln_w_q
+                   : (state_q == HL_OUT)   ? hl_c_q
+                   : (state_q == VA_OUT)   ? va_c_q
                    : (state_q == RQ_OUT)    ? (rq_xcyc_q ? rq_xaddr_q : rq_m_q)
                    : (state_q == ST_LERP)   ? lp_j_q[AW-1:0]                // LERP: word j of both rows
                    : (state_q == ST_LOAD_A) ? a_ld_word_q + AW'(g_cwords)   // gather copy source
@@ -817,14 +836,14 @@ module student_gemm #(
                              : start_ln ? (start_lnb ? LN_PAR : RQ_LOAD_P)
         : (start_rng & start_rng_load) ? RNG_LOAD_S : ST_LOAD_A;
       RQ_LOAD_L:   if (lut_ld_done)      state_d = dpar_q ? RQ_DPAR : RQ_LOAD_P;
-      ST_LOAD_A:   if (a_load_done)              state_d = lerp_q ? ST_LERP : ln_q ? LN_P1 : ST_MAC;       // tile fully loaded
+      ST_LOAD_A:   if (a_load_done)              state_d = lerp_q ? (vadd_q ? VA_OUT : ST_LERP) : ln_q ? LN_P1 : hlerp_q ? HL_OUT : ST_MAC;       // tile fully loaded
       ST_LERP:     if (lp_done)                  state_d = ST_FINISH;   // LERP: last word issued
       ST_MAC:      if (klast)                    state_d = ST_MAC_TAIL; // W row fully streamed
       ST_MAC_TAIL: if (pipe_idle)                state_d = ST_DRAIN;    // pipeline flushed
       ST_DRAIN:    if (t_q == n_wr)                                     // row's outputs all issued
                      state_d = (m_q == (m_len_q - 1'b1)) ? ST_FINISH : ST_MAC; // last W row? else next row
       ST_FINISH:   if (wr_out_q == '0 && !rng_busy)           state_d = ST_IDLE;     // all writes acked
-      RQ_LOAD_P:   if (rq_p_done)                state_d = ln_q ? LN_LOAD_G : RQ_LOAD_ACC; // param table loaded
+      RQ_LOAD_P:   if (rq_p_done)                state_d = ln_q ? LN_LOAD_G : hlerp_q ? ST_LOAD_A : RQ_LOAD_ACC; // param table loaded
       RQ_LOAD_ACC: if (rq_acc_done)              state_d = add_q ? RQ_LOAD_X : RQ_OUT;
       RQ_LOAD_X:   if (rq_x_done)                state_d = RQ_OUT;      // residual loaded
       RQ_OUT:      if (rq_out_done && !os_busy) state_d = (ostats_q | msums_q) ? RQ_STATS : ST_FINISH;
@@ -837,6 +856,8 @@ module student_gemm #(
       RNG_LOAD_S:  if (rng_ld_done)              state_d = rng_b_addr_q != '0 ? RNG_LOAD_B : ST_LOAD_A;
       RNG_LOAD_B:  if (rng_ld_done)              state_d = ST_LOAD_A;
       RQ_DPAR:     if (dp_done)                  state_d = RQ_LOAD_ACC;
+      HL_OUT:      if (hl_done)                  state_d = ST_FINISH;
+      VA_OUT:      if (va_done)                  state_d = ST_FINISH;
       default:                                   state_d = ST_IDLE;
     endcase
   end
@@ -882,7 +903,7 @@ module student_gemm #(
       ln_cnt_q <= '0;
       rng_q <= 1'b0; rngl_q <= 1'b0; dpar_q <= 1'b0;
       rng_cnt_q <= '0; rng_hasb_q <= 1'b0;
-      msums_q <= 1'b0; nparam_q <= 1'b0; sat16_q <= 1'b0;
+      msums_q <= 1'b0; nparam_q <= 1'b0; sat16_q <= 1'b0; hlerp_q <= 1'b0; vadd_q <= 1'b0;
       rng_s_addr_q <= '0; rng_b_addr_q <= '0;
       // rq_m_q, rq_p_cnt_q and lut_cnt_q have no reset: they address block
       // RAMs (an asynchronous reset there is DRC REQP-1840), and every job
@@ -1016,6 +1037,8 @@ module student_gemm #(
             msums_q    <= start_msums & start_requant;
             nparam_q   <= start_nparam & start_requant & ~start_dpar;
             sat16_q    <= start_sat16 & start_requant;
+            hlerp_q    <= start_hlerp & start_requant;
+            vadd_q     <= start_vadd & start_lerp & ~start_gather & ~start_requant & ~start_ln;
             rng_cnt_q  <= '0;
             rng_s_addr_q <= reg2hw.rng_s_addr.q;
             rng_b_addr_q <= reg2hw.rng_b_addr.q;
@@ -1116,7 +1139,7 @@ module student_gemm #(
             rd_stride_q    <= 32'(g_cwords) * 32'd4;
             rd_left_q      <= 32'(g_cwords);
           end
-          if (a_load_done && !lerp_q && !ln_q) begin   // LERP and LN jobs read no weights
+          if (a_load_done && !lerp_q && !ln_q && !hlerp_q) begin   // LERP, LN, HLERP: no weights
             // Reprogram the read engine for the weight stream: M rows of
             // K/4 beats, read exactly once for the whole tile.
             rd_addr_q      <= w_addr_q;
@@ -1212,6 +1235,15 @@ module student_gemm #(
             rd_left_q      <= onchip_q ? 32'd0 : 32'(m_len_q) * (a16_q ? 32'(n_rows_q >> 1) : 32'(n_rows_q));
             rq_m_q <= '0;
             rq_n_q <= '0;
+          end
+          if (rq_p_done && hlerp_q) begin
+            // HLERP: the source row next, one pixel per tile row
+            rd_addr_q      <= a_addr_q;
+            rd_row_base_q  <= a_addr_q;
+            rd_row_beats_q <= 32'(k_len_q >> 1);
+            rd_row_left_q  <= 32'(k_len_q >> 1);
+            rd_stride_q    <= (a_stride_q != 32'd0) ? a_stride_q : 32'(k_len_q) * 32'd2;
+            rd_left_q      <= 32'(n_rows_q) * 32'(k_len_q >> 1);
           end
           if (rq_p_done && ln_q) begin
             // LayerNorm A: gamma next, one int32 per channel
@@ -1532,13 +1564,14 @@ module student_gemm #(
   // Parameter RAM: {mult, shift, bias} per row m of the chunk, filled by
   // RQ_LOAD_P from the read stream. KWORDS entries, matching the tile RAM's
   // words per row, which is what bounds a chunk's M_LEN.
-  logic [31:0]    pm_mult [KWORDS];   // per-row multiplier, indexed by output row m
-  logic [5:0]     pm_shift[KWORDS];   // per-row right-shift amount
+  (* ram_style = "block" *) logic [31:0]    pm_mult [KWORDS];   // per-row multiplier, indexed by output row m
+  (* ram_style = "block" *) logic [5:0]     pm_shift[KWORDS];   // per-row right-shift amount
   logic [AW-1:0]  pm_raddr;           // read address: row m, or the token in LN_P1
   logic [NRW-1:0] ln_t_q;             // LN pass: token
   assign rq_pcnt  = nparam_q ? AW'(n_rows_q) : rq_mlen;
-  assign pm_raddr = (state_q == LN_P1) ? AW'(ln_t_q) : nparam_q ? AW'(rq_n_q) : rq_m_q;
-  logic [31:0]    pm_bias [KWORDS];   // per-row bias, added after the shift
+  assign pm_raddr = (state_q == LN_P1) ? AW'(ln_t_q) : (state_q == HL_OUT) ? hl_j_q
+                  : nparam_q ? AW'(rq_n_q) : rq_m_q;
+  (* ram_style = "block" *) logic [31:0]    pm_bias [KWORDS];   // per-row bias, added after the shift
 
   // Demultiplex the incoming words into the three parameter RAMs, in the
   // order they arrive: mult, shift, bias, for row 0, then row 1, ...
@@ -1546,18 +1579,18 @@ module student_gemm #(
   logic [AW-1:0]  dp_i4;
   logic [31:0]    dp_mult4, dp_bias4;
   logic [5:0]     dp_shift_q;
+  // One write port per RAM: the table load (one word, one RAM per beat)
+  // or the derived parameters (all three at once). With one write port and
+  // the registered read below, each RAM is a simple dual-port block RAM.
+  logic [AW-1:0] pm_waddr;
+  logic [2:0]    pm_we;             // mult, shift, bias
+  assign pm_waddr = dp_v4 ? dp_i4 : rq_p_cnt_q;
+  assign pm_we    = dp_v4 ? 3'b111
+                  : ((state_q == RQ_LOAD_P) && rd_valid) ? 3'(3'b001 << rq_p_sel_q) : 3'b000;
   always_ff @(posedge clk_i) begin
-    if ((state_q == RQ_LOAD_P) && rd_valid) begin
-      unique case (rq_p_sel_q)
-        2'd0:    pm_mult [rq_p_cnt_q] <= rd_data;
-        2'd1:    pm_shift[rq_p_cnt_q] <= rd_data[5:0];
-        default: pm_bias [rq_p_cnt_q] <= rd_data;
-      endcase
-    end else if (dp_v4) begin
-      pm_mult [dp_i4] <= dp_mult4;
-      pm_shift[dp_i4] <= dp_shift_q;
-      pm_bias [dp_i4] <= dp_bias4;
-    end
+    if (pm_we[0]) pm_mult [pm_waddr] <= dp_v4 ? dp_mult4   : rd_data;
+    if (pm_we[1]) pm_shift[pm_waddr] <= dp_v4 ? dp_shift_q : rd_data[5:0];
+    if (pm_we[2]) pm_bias [pm_waddr] <= dp_v4 ? dp_bias4   : rd_data;
   end
 
   // rq_p_done: the last row's bias word has just arrived.
@@ -1995,8 +2028,14 @@ module student_gemm #(
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       rq_amax_q <= '0;
-    end else if (start_strobe && (start_requant || start_ln)) begin
+    end else if (start_strobe && (start_requant || start_ln || start_vadd)) begin
       rq_amax_q <= '0;
+    end else if (va_push) begin
+      logic [31:0] ae, ao;
+      ae = (va_m5 < 0) ? 32'(-va_m5) : 32'(va_m5);
+      ao = (va_n5 < 0) ? 32'(-va_n5) : 32'(va_n5);
+      if (ae > rq_amax_q && ae >= ao) rq_amax_q <= ae;
+      else if (ao > rq_amax_q)        rq_amax_q <= ao;
     end else if (ln_v7 && ln_p2_7) begin
       logic [31:0] ae, ao, am;
       ae = (ln_ve7 < 0) ? 32'(-ln_ve7) : 32'(ln_ve7);
@@ -2015,8 +2054,10 @@ module student_gemm #(
   logic        ln_push;          // LN_P2: an output word (declared here for the FIFO)
   logic [31:0] ln_optr_q;        // its address
   assign ln_push       = ln_v7 & ln_p2_7;
-  assign rq_fifo_push  = (rq_v12 & rq_odd12) | ln_push;
-  assign rq_fifo_wdata = ln_push ? {ln_optr_q, ln_vo7[15:0], ln_ve7[15:0]}
+  assign rq_fifo_push  = (rq_v12 & rq_odd12) | ln_push | hl_push | va_push;
+  assign rq_fifo_wdata = va_push ? {va_optr_q, va_o5}
+                       : hl_push ? {hl_optr_q, hl_o3}
+                       : ln_push ? {ln_optr_q, ln_vo7[15:0], ln_ve7[15:0]}
                                  : {rq_out_ptr_q, rq_val12[15:0], rq_prev_q};
 
   always_ff @(posedge clk_i) begin
@@ -2035,7 +2076,8 @@ module student_gemm #(
   assign rq_wr_req  = (rq_fifo_cnt_q != '0);
   assign rq_wr_addr = rq_fifo[rq_fifo_rd_q][63:32];
   assign rq_wr_data = rq_fifo[rq_fifo_rd_q][31:0];
-  assign rq_fifo_pop = issue_wr & (state_q == RQ_OUT || state_q == LN_P2);
+  assign rq_fifo_pop = issue_wr & (state_q == RQ_OUT || state_q == LN_P2 || state_q == HL_OUT
+                                   || state_q == VA_OUT);
 
   // Produce while there is room for what is in flight plus a margin.
   logic rq_last_seen_q;        // the last element has entered the pipeline
@@ -2559,6 +2601,136 @@ module student_gemm #(
   end
   assign dp_done = (state_q == RQ_DPAR) & dp_all_q & ~dp_v1 & ~dp_v2 & ~dp_v3 & ~dp_v4;
 
+  // ------------------------------------------------ horizontal interpolation
+  //
+  // HL_OUT, output pixel j (outer), word c (inner):
+  //   H0 tile word c of every row, table row j (parameter RAM)
+  //   H1 the two source pixels selected (x0, x1 from the table)
+  //   H2 per lane a + (((b - a) * w) >>> 8), the small products in logic
+  //   then the word is queued at C_ADDR + j*C_STRIDE + 4c
+  logic           hl_all_q, hl_v1, hl_v2, hl_v3, hl_e1, hl_e2, hl_e3;
+  logic [31:0]    hl_a2, hl_b2;
+  logic [8:0]     hl_w2;
+  logic [31:0]    hl_orow_q;
+  logic           hl_issue;
+  assign hl_issue = (state_q == HL_OUT) & ~hl_all_q
+                  & (rq_fifo_cnt_q < ($clog2(RQ_FIFO_D)+1)'(RQ_FIFO_D - 8));
+  always_ff @(posedge clk_i) begin
+    if (state_q != HL_OUT) begin
+      hl_j_q <= '0; hl_c_q <= '0; hl_all_q <= 1'b0;
+    end else if (hl_issue) begin
+      if (hl_c_q == k_words - 1'b1) begin
+        hl_c_q <= '0;
+        if (hl_j_q == rq_mlen - 1'b1) hl_all_q <= 1'b1;
+        else                          hl_j_q   <= hl_j_q + 1'b1;
+      end else begin
+        hl_c_q <= hl_c_q + 1'b1;
+      end
+    end
+  end
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      hl_v1 <= 1'b0; hl_v2 <= 1'b0; hl_v3 <= 1'b0;
+    end else begin
+      hl_v1 <= hl_issue; hl_v2 <= hl_v1; hl_v3 <= hl_v2;
+    end
+  end
+  (* use_dsp = "no" *) logic signed [25:0] hl_p0, hl_p1;
+  logic signed [16:0] hl_d0, hl_d1;
+  assign hl_d0 = 17'($signed(hl_b2[15:0]))  - 17'($signed(hl_a2[15:0]));
+  assign hl_d1 = 17'($signed(hl_b2[31:16])) - 17'($signed(hl_a2[31:16]));
+  assign hl_p0 = hl_d0 * $signed({1'b0, hl_w2});
+  assign hl_p1 = hl_d1 * $signed({1'b0, hl_w2});
+  always_ff @(posedge clk_i) begin
+    hl_e1 <= (hl_c_q == k_words - 1'b1);
+    // H1 -> H2: the two pixels (rq_mult1 = x0 | x1 << 16, rq_bias1 = w)
+    hl_a2 <= a_q[rq_mult1[RW-1:0]];
+    hl_b2 <= a_q[rq_mult1[16 +: RW]];
+    hl_w2 <= rq_bias1[8:0];
+    hl_e2 <= hl_e1;
+    // H3: the interpolated word
+    hl_o3 <= {16'($signed(hl_a2[31:16]) + 16'(hl_p1 >>> 8)),
+              16'($signed(hl_a2[15:0])  + 16'(hl_p0 >>> 8))};
+    hl_e3 <= hl_e2;
+  end
+  assign hl_push = hl_v3;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      hl_optr_q <= '0; hl_orow_q <= '0;
+    end else if (state_q != HL_OUT) begin
+      hl_optr_q <= c_ptr_q; hl_orow_q <= c_ptr_q;
+    end else if (hl_push) begin
+      if (hl_e3) begin
+        hl_optr_q <= hl_orow_q + c_stride_q;
+        hl_orow_q <= hl_orow_q + c_stride_q;
+      end else begin
+        hl_optr_q <= hl_optr_q + 32'd4;
+      end
+    end
+  end
+  assign hl_done = (state_q == HL_OUT) & hl_all_q & ~hl_v1 & ~hl_v2 & ~hl_v3
+                 & (rq_fifo_cnt_q == '0);
+
+  // ------------------------------------------------------------ vector add
+  //
+  // VA_OUT, word c of the two tile rows a (row 0) and b (row 1):
+  //   V0 read word c   V1 the words arrive   V2, V3 the four products (DSP)
+  //   V4 rounding and shift   V5 sum, saturation; then the word is queued
+  //   at C_ADDR + 4c
+  logic               va_all_q, va_v1, va_v2, va_v3, va_v4, va_v5, va_issue;
+  logic signed [15:0] va_a0, va_a1, va_b0, va_b1;
+  (* use_dsp = "yes" *) logic signed [48:0] va_pa0, va_pa1, va_pb0, va_pb1;
+  (* use_dsp = "yes" *) logic signed [48:0] va_qa0, va_qa1, va_qb0, va_qb1;
+  logic signed [31:0] va_ra0, va_ra1, va_rb0, va_rb1;
+  assign va_issue = (state_q == VA_OUT) & ~va_all_q
+                  & (rq_fifo_cnt_q < ($clog2(RQ_FIFO_D)+1)'(RQ_FIFO_D - 8));
+  always_ff @(posedge clk_i) begin
+    if (state_q != VA_OUT) begin
+      va_c_q <= '0; va_all_q <= 1'b0;
+    end else if (va_issue) begin
+      if (va_c_q == k_words - 1'b1) va_all_q <= 1'b1;
+      else                          va_c_q   <= va_c_q + 1'b1;
+    end
+  end
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      va_v1 <= 1'b0; va_v2 <= 1'b0; va_v3 <= 1'b0; va_v4 <= 1'b0; va_v5 <= 1'b0;
+    end else begin
+      va_v1 <= va_issue; va_v2 <= va_v1; va_v3 <= va_v2; va_v4 <= va_v3; va_v5 <= va_v4;
+    end
+  end
+  always_ff @(posedge clk_i) begin
+    // V1 -> V2: the lanes and their products
+    va_pa0 <= $signed(a_q[0][15:0])  * $signed({1'b0, add_mx_q});
+    va_pa1 <= $signed(a_q[0][31:16]) * $signed({1'b0, add_mx_q});
+    va_pb0 <= $signed(a_q[1][15:0])  * $signed({1'b0, add_mh_q});
+    va_pb1 <= $signed(a_q[1][31:16]) * $signed({1'b0, add_mh_q});
+    // V3: the DSP output registers
+    va_qa0 <= va_pa0; va_qa1 <= va_pa1; va_qb0 <= va_pb0; va_qb1 <= va_pb1;
+    // V4: round(v m / 2^s), the low 32 bits
+    va_ra0 <= 32'((64'(va_qa0) + ((add_sx_q != 6'd0) ? (64'sd1 <<< (add_sx_q - 6'd1)) : 64'sd0)) >>> add_sx_q);
+    va_ra1 <= 32'((64'(va_qa1) + ((add_sx_q != 6'd0) ? (64'sd1 <<< (add_sx_q - 6'd1)) : 64'sd0)) >>> add_sx_q);
+    va_rb0 <= 32'((64'(va_qb0) + ((add_sh_q != 6'd0) ? (64'sd1 <<< (add_sh_q - 6'd1)) : 64'sd0)) >>> add_sh_q);
+    va_rb1 <= 32'((64'(va_qb1) + ((add_sh_q != 6'd0) ? (64'sd1 <<< (add_sh_q - 6'd1)) : 64'sd0)) >>> add_sh_q);
+    // V5: sum, 14-bit saturation
+    begin
+      logic signed [32:0] s0, s1;
+      s0 = 33'(va_ra0) + 33'(va_rb0);
+      s1 = 33'(va_ra1) + 33'(va_rb1);
+      va_m5 <= (s0 > 33'sd8191) ? 16'sd8191 : (s0 < -33'sd8191) ? -16'sd8191 : 16'(s0);
+      va_n5 <= (s1 > 33'sd8191) ? 16'sd8191 : (s1 < -33'sd8191) ? -16'sd8191 : 16'(s1);
+    end
+  end
+  assign va_o5   = {va_n5, va_m5};
+  assign va_push = va_v5;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)                  va_optr_q <= '0;
+    else if (state_q != VA_OUT)   va_optr_q <= c_ptr_q;
+    else if (va_push)             va_optr_q <= va_optr_q + 32'd4;
+  end
+  assign va_done = (state_q == VA_OUT) & va_all_q & ~va_v1 & ~va_v2 & ~va_v3 & ~va_v4 & ~va_v5
+                 & (rq_fifo_cnt_q == '0);
+
   // Diagnostics: what the FSM is waiting on. Declared here, after the signals
   // it samples, so the testbench compiler accepts it.
   // Per-job bus counters. The question a stalled job has to answer is whether
@@ -2626,7 +2798,8 @@ module student_gemm #(
     if (!rst_ni) begin
       stall_cnt <= 0;
     end else if (state_q == ST_IDLE || issue_rd || issue_wr || rsp_rd || rsp_wr || adv
-                 || ln_issue || ly_busy || par_busy || rng_busy || state_q == RQ_DPAR) begin
+                 || ln_issue || ly_busy || par_busy || rng_busy || state_q == RQ_DPAR
+                 || state_q == HL_OUT || state_q == VA_OUT) begin
       stall_cnt <= 0;
     end else begin
       stall_cnt <= stall_cnt + 1;

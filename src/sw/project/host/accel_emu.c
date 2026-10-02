@@ -29,7 +29,7 @@ static uint32_t regs[NREGS];
 /* the latched job */
 static struct {
     int      busy, requant, gather, add, relu, lut, lut_load, a16, w16, ostats, onchip, osums, grelu;
-    int      lutint, wsh, lerp, ln, lnb, rng, rngl, dpar, msums, nparam, sat16;
+    int      lutint, wsh, lerp, ln, lnb, rng, rngl, dpar, msums, nparam, sat16, hlerp, vadd;
     uint32_t dp_fk, dp_gb, dp_sh, dp_m0, rng_beta_m, rng_beta_sh;
     uint32_t ln_zs, ln_fm, ln_invm, ln_sh;
     uint32_t lut_addr;
@@ -38,6 +38,7 @@ static struct {
     uint32_t k, m, n;
     uint32_t g_addr, g_geom, g_chan, g_conv, g_start;
     uint32_t m_done;                 /* GEMM: weight rows finished */
+    uint32_t polls;                  /* STATUS reads so far (DAV2_EMU_SLOW) */
     uint32_t writes;                 /* for DBG2 */
 } job;
 
@@ -263,6 +264,7 @@ static void latch(void)
     job.osums    = ((ctrl >> 12) & 1u) && job.ostats;
     job.grelu    = ((ctrl >> 13) & 1u) && job.gather;
     job.lerp     = ((ctrl >> 19) & 1u) && !job.requant && !job.gather && !job.ln;
+    job.vadd     = ((ctrl >> 29) & 1u) && job.lerp;
     job.wsh      = job.w16 ? (int)((ctrl >> 14) & 15u) : 0;
     job.lutint   = ((ctrl >> 18) & 1u) && job.lut;
     if (((ctrl >> 13) & 1u) && !job.gather) fail("CTRL.grelu without CTRL.gather");
@@ -283,6 +285,7 @@ static void latch(void)
     job.msums    = ((ctrl >> 25) & 1u) && job.requant;
     job.nparam   = ((ctrl >> 26) & 1u) && job.requant && !job.dpar;
     job.sat16    = ((ctrl >> 27) & 1u) && job.requant;
+    job.hlerp    = ((ctrl >> 28) & 1u) && job.requant;
     if (job.sat16 && (job.lut || job.add)) fail("CTRL.sat16 with the table or the add");
     if (job.msums && (R(S_ADDR) & 3u)) fail("CTRL.msums: S_ADDR unaligned");
     job.rng_beta_m = R(RNG_BETA_M); job.rng_beta_sh = R(RNG_BETA_SH);
@@ -308,6 +311,21 @@ static void latch(void)
         const uint32_t k = (job.dp_sh >> 16) & 31u;
         if (!rng_valid || job.dp_m0 + job.m > rng_rows) fail("CTRL.dpar outside the table");
         if (!((job.dp_sh >> 24) & 1u) && (k < 1 || k > 31)) fail("CTRL.dpar: DP_SH.k out of range");
+    }
+    if (job.hlerp) {
+        /* CTRL.hlerp: its own contract; the table and the row are read now */
+        const uint32_t *tab = (const uint32_t *)ptr(job.p_addr);
+        if (job.n < 1 || job.n > NROWS) fail("CTRL.hlerp: N_ROWS out of range");
+        if (job.k < 2 || (job.k & 1u) || job.k > KMAX) fail("CTRL.hlerp: K_LEN out of range");
+        if (job.m < 1 || job.m > KMAX / 2) fail("CTRL.hlerp: M_LEN out of range");
+        if ((job.a_addr | job.a_stride | job.p_addr | job.c_addr | job.c_stride) & 3u)
+            fail("CTRL.hlerp: unaligned address");
+        for (uint32_t j = 0; j < job.m; j++)
+            if ((tab[3 * j] & 0xffffu) >= job.n || (tab[3 * j] >> 16) >= job.n || tab[3 * j + 2] > 256u)
+                fail("CTRL.hlerp: table entry out of range");
+        a_snapshot();
+        ln_valid = 0;                      /* the tile is overwritten */
+        return;
     }
     job.ln_zs    = R(LN_ZS);    job.ln_fm    = R(LN_FM);
     job.ln_invm  = R(LN_INVM);  job.ln_sh    = R(LN_SH);
@@ -427,13 +445,52 @@ static void step(void)
 {
     if (!job.busy)
         return;
-    if (job.requant) {
+    {
+        /* DAV2_EMU_SLOW=n: a job needs n more STATUS reads before it
+         * progresses, so that the driver's waits run their idle steps */
+        static long slow = -1;
+        if (slow < 0) {
+            const char *e = getenv("DAV2_EMU_SLOW");
+            slow = e ? atol(e) : 0;
+        }
+        if (job.polls++ < (uint32_t)slow)
+            return;
+    }
+    if (job.hlerp) {
+        /* CTRL.hlerp: output pixel j from source pixels x0, x1 */
+        const uint32_t *tab = (const uint32_t *)ptr(job.p_addr);
+        for (uint32_t j = 0; j < job.m; j++) {
+            const uint32_t x0 = tab[3 * j] & 0xffffu, x1 = tab[3 * j] >> 16;
+            const int32_t w = (int32_t)tab[3 * j + 2];
+            int16_t *o = (int16_t *)ptr(job.c_addr + j * job.c_stride);
+            for (uint32_t c = 0; c < job.k; c++) {
+                const int32_t a = a_elem(x0, c), b = a_elem(x1, c);
+                o[c] = (int16_t)(a + (((b - a) * w) >> 8));
+            }
+        }
+        job.writes = job.m * job.k / 2u;
+        job.busy = 0;
+    } else if (job.requant) {
         requant_all();
         job.writes = job.n * job.m / 2u;
         job.busy = 0;
     } else if (job.ln) {
         if (job.lnb) ln_phase_b(); else ln_phase_a();
         job.writes = job.lnb ? job.n * job.k / 2u : 0u;
+        job.busy = 0;
+    } else if (job.vadd) {
+        /* CTRL.vadd: the requantisation's add epilogue on the two rows */
+        int16_t *o = (int16_t *)ptr(job.c_addr);
+        int32_t amax = 0;
+        for (uint32_t e = 0; e < job.k; e++) {
+            int64_t v = (int64_t)(int32_t)apply_mult(a_elem(0, e), job.add_mx, (int)(job.add_shift & 63u))
+                      + (int64_t)(int32_t)apply_mult(a_elem(1, e), job.add_mh, (int)((job.add_shift >> 8) & 63u));
+            v = v > 8191 ? 8191 : v < -8191 ? -8191 : v;
+            o[e] = (int16_t)v;
+            if ((v < 0 ? -v : v) > amax) amax = (int32_t)(v < 0 ? -v : v);
+        }
+        R(RQ_AMAX) = (uint32_t)amax;
+        job.writes = job.k / 2u;
         job.busy = 0;
     } else if (job.lerp) {
         /* CTRL.lerp: the two A rows (read at the start), interpolated */
@@ -473,7 +530,7 @@ volatile uint32_t *dav2_emu_reg(uint32_t addr)
     static int init;
     if (!init) {
         init = 1;
-        R(CAPS) = (255u << 24) | (7u << 21) | ((uint32_t)KMAX << 8) | NROWS;   /* bits 24-31: table, int16 input and weights, row statistics, result RAM, tap reuse, row sums, gather ReLU; bit 23: LayerNorm */
+        R(CAPS) = (255u << 24) | (15u << 20) | ((uint32_t)KMAX << 8) | NROWS;   /* bits 24-31: table, int16 input and weights, row statistics, result RAM, tap reuse, row sums, gather ReLU; bit 23: LayerNorm */
     }
     if (addr < STUDENT_GEMM0_BASE_ADDR || addr >= STUDENT_GEMM0_BASE_ADDR + NREGS * 4u)
         fail("register access outside the block");

@@ -1,4 +1,4 @@
-# Performance — how one frame went from 93.6 s to 7.2 s (measured) and about 1.31 s (estimated)
+# Performance — how one frame went from 93.6 s to 1.45 s (measured)
 
 This is the record of the speed-up work: what was measured, what each change
 did, and what is left. Every step kept the FPGA output **bit-exact with the
@@ -10,7 +10,9 @@ simulation and on the accelerator emulator while the board was unavailable;
 §6 has the measurement taken once the board came back, confirming bit-exact
 output at 8.667 s per frame. §6 also covers round six, which brought the
 frame to 8.187 s, and round seven, which removed all floating point and
-brought it to 7.20 s.
+brought it to 7.20 s. Rounds eight to thirty-three were again developed
+while the board was unavailable; their measurement is in round
+thirty-three: 1.42 to 1.45 s per frame, bit-exact with the emulator build.
 
 Terms used below: *frame* — one 126×126 depth map; *GEMM* — a matrix
 multiplication, the accelerator's job; *requantisation* — turning the int32
@@ -21,19 +23,21 @@ sums a GEMM produces back into int16 activations with a per-row scale;
 
 ## 1. The result
 
-| | Start of the work | After round 1 (measured) | **Current (measured, §6)** |
-|---|---|---|---|
-| Frame time (inference only) | 93.6 s | 14.2 s | **7.20 s** |
-| Frames per second | 0.0107 | 0.0704 | **0.139** |
-| Result readout to the PC | ~30 s (hex text over the console) | 0.7 s (JTAG system bus) | 0.36 s (int16) |
-| Accelerator | 16 multipliers, 1 read in flight, 8.3 cycles/beat | 64 multipliers, 8 in flight, 3.2 cycles/beat | **128 multipliers, 8 in flight, 2.1 cycles/beat** |
-| FPGA output vs host build | bit-exact | bit-exact | **bit-exact (15876/15876)** |
-| Correlation with PyTorch (demo) | 0.999836 | 0.999872 | 0.999862 |
-| LUT / BRAM / DSP | 12.4 % / 23.0 % / 3.1 % | 14.8 % / 36.9 % / 10.4 % | **18.9 % / 54.4 % / 20.4 %** |
-| Timing (WNS, 50 MHz) | +0.287 ns | +0.121 ns | **+0.395 ns** |
+| | Start of the work | After round 1 (measured) | Round 7 (measured, §6) | **Round 33 (measured, §6)** |
+|---|---|---|---|---|
+| Frame time (inference only) | 93.6 s | 14.2 s | 7.20 s | **1.448 s (demo), 1.417 s (road)** |
+| Frames per second | 0.0107 | 0.0704 | 0.139 | **0.69 to 0.71** |
+| Result readout to the PC | ~30 s (hex text over the console) | 0.7 s (JTAG system bus) | 0.36 s (int16) | 0.6 s (int16) |
+| Accelerator | 16 multipliers, 1 read in flight, 8.3 cycles/beat | 64 multipliers, 8 in flight, 3.2 cycles/beat | 128 multipliers, 8 in flight, 2.1 cycles/beat | **128 multipliers, 8 in flight, 1.5 cycles/beat, about 2370 jobs** |
+| FPGA output vs host build | bit-exact | bit-exact | bit-exact (15876/15876) | **bit-exact with the emulator build (15876/15876)** |
+| Correlation with PyTorch (demo) | 0.999836 | 0.999872 | 0.999862 | 0.9999 |
+| LUT / BRAM / DSP | 12.4 % / 23.0 % / 3.1 % | 14.8 % / 36.9 % / 10.4 % | 18.9 % / 54.4 % / 20.4 % | **40.0 % / 91.9 % / 43.8 %** |
+| Timing (WNS, 50 MHz) | +0.287 ns | +0.121 ns | +0.395 ns | **+0.115 ns** |
 
-Where the 7.20 s goes now (cycles at 50 MHz, measured on the board — see
-§6 for the full profile and how it compares to the 14.2 s breakdown below):
+Where the 7.20 s of round seven went (cycles at 50 MHz, measured on the
+board; see §6 for the full profile and how it compares to the 14.2 s
+breakdown below). The profile of the 1.45 s frame is in §6, round
+thirty-three.
 
 | Operator | Mcycles (14.2 s) | Mcycles (8.2 s) | Mcycles (7.2 s) | Runs on |
 |---|---|---|---|---|
@@ -1451,6 +1455,106 @@ thirty-one.
 Model: attention 8.9 → 6.4 Mcycles (the block +1.1 for the normalisation
 jobs; block idle before the attention's GEMMs 2.6 → 0.3); frame 70.5 →
 68.0 Mcycles, **about 1.31 s**. About 2167 jobs per frame.
+
+### Round thirty-three — interpolation rows and the residual add on the block; first board run since round seven (hardware; measured)
+
+Two new jobs (CAPS bit 20):
+- **`CTRL.hlerp`** (a requantisation job): the horizontal step of the
+  bilinear interpolation. The parameter load reads a table with one row
+  per output pixel j: the two source pixels x0 | x1 << 16 and the weight
+  w (0..256). The job then loads one source row (w pixels of C channels)
+  into the tile RAM and writes each output pixel's C channels as
+  a + ((b − a) · w >> 8), two channels per word. The interpolation
+  producer runs one job per output row; the vertical step stays the LERP
+  job of round twenty-seven.
+- **`CTRL.vadd`** (with `CTRL.lerp`): the residual add of two int16
+  tensors, out = sat14(round(a · m_x / 2^s_x) + round(b · m_h / 2^s_h)),
+  in a 5-stage pipeline with 4 DSP products. The job updates RQ_AMAX, so
+  the CPU gets the output's maximum. The add producer runs it in chunks
+  of 2048 elements.
+
+Both producers now claim a row or a range before they start its job. The
+CPU's idle steps run while the producer waits for the block, and before
+this change an idle step could take the same row. In the emulator with
+slow jobs (`DAV2_EMU_SLOW` = 3, 5, 20), this caused double work or a
+skipped row. The KMAX field in CAPS is now 12 bits wide (driver mask
+0xfff).
+
+**First board run since round seven.** The board was connected again.
+Three faults appeared and were fixed:
+1. *The program overlapped its stack.* The .bss segment ended at 0x3FE20,
+   which is past the main stack top (0x38000) and the host I/O block
+   (0x3F000). The linker does not check this. The boot crashed with a
+   load fault in `dav2_qgemm_cpu`. The self-test arrays and the boot
+   self-test arena now share one pool (`dav2_boot_pool`, 37,376 bytes). The
+   scratch buffer has 16384 elements, the exponent cache has 128 entries
+   and TP_MAX is 128. The program now ends at 0x35AD0.
+2. *Parameter RAM entry 0 was wrong in hardware.* Four self-tests failed
+   (add/ReLU, lookup table, int16 input, result RAM). A diagnostic read
+   showed m = 0 at entry 0 while entries 1 to 7 were correct. The
+   simulation was correct. The RTL wrote `pm_mult`, `pm_shift` and
+   `pm_bias` from two processes (the table load and the derived
+   parameters of round thirty-one), so Vivado built true dual-port block
+   RAMs, and the two write ports did not behave like the RTL. The three
+   RAMs now have one write port each: a multiplexer chooses the table
+   word or the derived row. With the registered read, each is a simple
+   dual-port block RAM.
+3. *Routing failed.* A first fix made the three RAMs distributed RAM
+   (1024 × 70 bits). The wide read multiplexers (MUXF7/MUXF8) crowded
+   the area around the block's RAMs. After three hours of routing, 179
+   nets were left unrouted (`Route 35-162`). With block RAMs (2.5 more
+   tiles), the design routes in the normal time.
+
+The first measurement, with the round thirty-two bitstream before fault 2
+was fixed, was 5.02 s per frame (251 Mcycles). Most of the requantisation
+ran on the CPU, because the failed self-tests turned the block's
+options off.
+
+Board measurement, round thirty-three bitstream (cycles at 50 MHz):
+
+| | demo | road |
+|---|---|---|
+| Frame | **72.4 Mcycles, 1.448 s** | **70.9 Mcycles, 1.417 s** |
+| GEMM (accelerator) | 31.0 | 31.1 |
+| requantise | 20.3 | 18.8 |
+| layernorm | 6.9 | 7.0 |
+| attention | 6.8 | 6.8 |
+| other | 3.9 | 3.8 |
+| gelu | 1.7 | 1.7 |
+| im2col | 1.1 | 1.1 |
+| interpolate | 0.3 | 0.3 |
+| add/relu | 0.2 | 0.2 |
+| Jobs per frame | 2370 (1624 overlapped) | 2340 (1604 overlapped) |
+| Block busy | 53.6 Mcycles, 1.5 cycles/beat | 53.6 Mcycles |
+
+The profile counts CPU time per operator. The GEMM row is mostly CPU time
+spent waiting for the block. Of the LayerNorm, 2.8 Mcycles are the
+statistics, 1.1 the gamma/beta step and 0.6 the requantisation. Of the
+attention, 2.5 Mcycles are waits for the block. All 21 self-tests print
+"ok", and the boot self-test prints `DAV2_SELFTEST c1bf94c1`. The output
+is bit-exact with `dav2_host_emu` on both images. The correlation with
+PyTorch is 0.9999 (demo) and 1.0000 (road). `build/dav2/comparison_r33.png`
+shows the input, the FPGA output and the PyTorch output side by side.
+
+**The cycle model was too optimistic.** It modelled a convolution as one
+job, so it hid the producer's work between the tiles. It now models each
+tile with the producer's need calls. With this change the round
+thirty-two estimate is 70.4 Mcycles instead of 68.0. For round
+thirty-three the model gives 66.0 Mcycles; the board needs 70.9 to 72.4,
+which is 7 to 10 % more.
+
+Checks: `student_gemm_tb` with HLERP and VADD cases (+hl_only, +va_only)
+and the single write port: PASSED, 1,064,871 words. Same output, bit for
+bit (11 images; emulator with `DAV2_EMU_SLOW` = 0, 3, 5 and 20).
+Bitstream: timing met, WNS +0.115 ns, WHS +0.022 ns, 0 failing endpoints;
+LUT 40.0 % (LUTRAM 15.6 %), BRAM 91.9 % (335.5 tiles), DSP 43.8 %. The
+warning kinds are those of round thirty-two (DPIP/DPOP, SYNTH-10 wide
+multipliers, REQP-1840, DPIR-1). The 4 SYNTH-5 warnings are in the DDR3
+cache (`dirty_mem`), outside the student files.
+
+The block now waits mostly for the LayerNorm statistics and the token
+embedding (6.7 Mcycles of idle before LayerNorm A in the model), the first
+chunk of each requantisation and the start of each GEMM.
 
 ## 7. What is left, in order of expected gain
 

@@ -1602,6 +1602,142 @@ module student_gemm_tb;
       $display("  ok, %0d outputs", ndim * mdim);
   endtask
 
+  // Horizontal interpolation (CTRL.hlerp): w source pixels of C channels
+  // (pixels astride_w words apart) to ow output pixels (ostride_w words
+  // apart), align_corners, weights in Q8 as the driver computes them.
+  task automatic run_hlerp(input int w, input int cdim, input int ow, input int astride_w,
+                           input int ostride_w);
+    int mismatches = 0;
+    int x0 [1024], x1 [1024], wq [1024];
+    $display("--- HLERP w=%0d C=%0d -> %0d", w, cdim, ow);
+    for (int p = 0; p < w; p++)
+      for (int i = 0; i < astride_w; i++)
+        memory.mem[mem_word(A_BASE) + p * astride_w + i] =
+            {16'($signed($urandom % 16383) - 8191), 16'($signed($urandom % 16383) - 8191)};
+    for (int j = 0; j < ow; j++) begin
+      int num, den, j0, q;
+      j0 = 0; q = 0;
+      if (ow > 1) begin
+        num = j * (w - 1); den = ow - 1;
+        j0 = num / den;
+        q = ((num % den) * 512 + den) / (2 * den);
+      end
+      if (j0 > w - 1) j0 = w - 1;
+      x0[j] = j0; x1[j] = (j0 + 1 < w) ? j0 + 1 : w - 1; wq[j] = q;
+      memory.mem[mem_word(P_BASE) + 3 * j]     = x0[j] | (x1[j] << 16);
+      memory.mem[mem_word(P_BASE) + 3 * j + 1] = 0;
+      memory.mem[mem_word(P_BASE) + 3 * j + 2] = wq[j];
+    end
+    for (int i = 0; i < ow * ostride_w; i++)
+      memory.mem[mem_word(O_BASE) + i] = 32'hdead_beef;
+    bus.put_word(R_A_ADDR,   A_BASE);
+    bus.put_word(R_A_STRIDE, astride_w * 4);
+    bus.put_word(R_P_ADDR,   P_BASE);
+    bus.put_word(R_C_ADDR,   O_BASE);
+    bus.put_word(R_C_STRIDE, ostride_w * 4);
+    bus.put_word(R_K_LEN,    cdim);
+    bus.put_word(R_M_LEN,    ow);
+    bus.put_word(R_N_ROWS,   w);
+    bus.put_word(R_S_ADDR,   32'h0);
+    bus.put_word(R_CTRL,     32'h3 | 32'h1000_0000);
+    rq_wait("hlerp");
+    for (int j = 0; j < ow; j++)
+      for (int c = 0; c < cdim; c++) begin
+        logic [31:0] aw, bw, ow_;
+        int a, b, e, got;
+        aw = memory.mem[mem_word(A_BASE) + x0[j] * astride_w + c / 2];
+        bw = memory.mem[mem_word(A_BASE) + x1[j] * astride_w + c / 2];
+        a = c[0] ? int'($signed(aw[31:16])) : int'($signed(aw[15:0]));
+        b = c[0] ? int'($signed(bw[31:16])) : int'($signed(bw[15:0]));
+        e = (a * (256 - wq[j]) + b * wq[j]) >>> 8;
+        ow_ = memory.mem[mem_word(O_BASE) + j * ostride_w + c / 2];
+        got = c[0] ? int'($signed(ow_[31:16])) : int'($signed(ow_[15:0]));
+        checks++;
+        if (got !== e) begin
+          if (mismatches < 5) $display("  FAIL j=%0d c=%0d: got %0d expected %0d", j, c, got, e);
+          mismatches++;
+        end
+      end
+    for (int j = 0; j < ow; j++)
+      for (int i = cdim / 2; i < ostride_w; i++)
+        if (memory.mem[mem_word(O_BASE) + j * ostride_w + i] !== 32'hdead_beef) begin
+          if (mismatches < 5) $display("  FAIL: gap of pixel %0d written", j);
+          mismatches++;
+        end
+    if (mismatches) begin
+      $display("  %0d wrong", mismatches);
+      errors += mismatches;
+    end else
+      $display("  ok, %0d outputs", ow * cdim);
+  endtask
+
+  // Vector add (CTRL.lerp | CTRL.vadd): rows a and b of K int16,
+  // stride_words apart; word j = per lane sat14(round(a mx / 2^sx) +
+  // round(b mh / 2^sh)); RQ_AMAX the largest |out|.
+  task automatic run_vadd(input int kdim, input int stride_words, input int sx, input int shh);
+    int mismatches = 0, amax = 0;
+    longint mx = 32'h4000_0000 + ($urandom % 32'h3fff_ffff);
+    longint mh = 32'h4000_0000 + ($urandom % 32'h3fff_ffff);
+    logic [31:0] am;
+    $display("--- VADD K=%0d stride=%0d words, shifts %0d, %0d", kdim, stride_words, sx, shh);
+    for (int i = 0; i < kdim / 2 + stride_words; i++)
+      memory.mem[mem_word(A_BASE) + i] = {16'($signed($urandom % 16383) - 8191),
+                                          16'($signed($urandom % 16383) - 8191)};
+    for (int i = 0; i < kdim / 2 + 4; i++)
+      memory.mem[mem_word(C_BASE) + i] = 32'hdead_beef;
+    bus.put_word(R_A_ADDR,   A_BASE);
+    bus.put_word(R_A_STRIDE, stride_words * 4);
+    bus.put_word(R_W_ADDR,   A_BASE);
+    bus.put_word(R_W_STRIDE, 0);
+    bus.put_word(R_C_ADDR,   C_BASE);
+    bus.put_word(R_C_STRIDE, 0);
+    bus.put_word(R_S_ADDR,   0);
+    bus.put_word(R_K_LEN,    kdim);
+    bus.put_word(R_M_LEN,    1);
+    bus.put_word(R_N_ROWS,   2);
+    bus.put_word(R_ADD_MX,   mx[31:0]);
+    bus.put_word(R_ADD_MH,   mh[31:0]);
+    bus.put_word(R_ADD_SH,   sx | (shh << 8));
+    bus.put_word(R_CTRL,     32'h1 | 32'h8_0000 | 32'h2000_0000);
+    rq_wait("vadd");
+    for (int j = 0; j < kdim / 2; j++) begin
+      logic [31:0] aw, bw, ow;
+      aw = memory.mem[mem_word(A_BASE) + j];
+      bw = memory.mem[mem_word(A_BASE) + j + stride_words];
+      ow = memory.mem[mem_word(C_BASE) + j];
+      for (int l = 0; l < 2; l++) begin
+        int a, b, got, e, ra, rb;
+        longint p;
+        a = l ? int'($signed(aw[31:16])) : int'($signed(aw[15:0]));
+        b = l ? int'($signed(bw[31:16])) : int'($signed(bw[15:0]));
+        got = l ? int'($signed(ow[31:16])) : int'($signed(ow[15:0]));
+        p = longint'(a) * mx; if (sx) p = p + (64'sd1 <<< (sx - 1)); p = p >>> sx; ra = int'(p[31:0]);
+        p = longint'(b) * mh; if (shh) p = p + (64'sd1 <<< (shh - 1)); p = p >>> shh; rb = int'(p[31:0]);
+        e = ln_sat(longint'(ra) + longint'(rb));
+        if ((e < 0 ? -e : e) > amax) amax = e < 0 ? -e : e;
+        checks++;
+        if (got !== e) begin
+          if (mismatches < 5) $display("  FAIL word %0d lane %0d: got %0d expected %0d", j, l, got, e);
+          mismatches++;
+        end
+      end
+    end
+    if (memory.mem[mem_word(C_BASE) + kdim / 2] !== 32'hdead_beef) begin
+      $display("  FAIL: a word past the end was written");
+      mismatches++;
+    end
+    bus.get_word(R_RQ_AMAX, am);
+    if (am !== amax) begin
+      $display("  FAIL: RQ_AMAX %0d, expected %0d", am, amax);
+      mismatches++;
+    end
+    if (mismatches) begin
+      $display("  %0d wrong", mismatches);
+      errors += mismatches;
+    end else
+      $display("  ok, %0d outputs", kdim);
+  endtask
+
   // ------------------------------------------------------------------ main
 
   initial begin
@@ -1614,12 +1750,24 @@ module student_gemm_tb;
     bus.reset();
 
     bus.get_word(R_CAPS, caps);
-    $display("caps = 0x%08x (nrows=%0d kmax=%0d)", caps, caps[7:0], caps[20:8]);
-    if (caps[7:0] !== NROWS[7:0] || caps[20:8] !== KMAX[12:0] || caps[23:21] !== 3'b111) begin
+    $display("caps = 0x%08x (nrows=%0d kmax=%0d)", caps, caps[7:0], caps[19:8]);
+    if (caps[7:0] !== NROWS[7:0] || caps[19:8] !== KMAX[11:0] || caps[23:20] !== 4'b1111) begin
       $display("FAIL: caps does not match the parameters");
       errors++;
     end
 
+    if ($test$plusargs("va_only")) begin
+      run_vadd(64, 40, 31, 30);
+      run_vadd(2048, 1100, 0, 31);
+      $display("student_gemm_tb VADD-only: %0d errors", errors);
+      $finish;
+    end
+    if ($test$plusargs("hl_only")) begin
+      run_hlerp(72, 32, 126, 16, 16);
+      run_hlerp(9, 64, 18, 33, 34);
+      $display("student_gemm_tb HLERP-only: %0d errors", errors);
+      $finish;
+    end
     if ($test$plusargs("smx_only")) begin
       run_nparam(82, 82, 1, 0);
       run_nparam(82, 82, 1, 1);
@@ -1765,6 +1913,21 @@ module student_gemm_tb;
     run_nparam(20, 30, 0, 1);                    // 14-bit, with bias, column sums
     run_nparam(128, 1024, 1, 1);                 // full tile, M = KWORDS
     run_nparam(2, 2, 1, 1);
+    // horizontal interpolation (CTRL.hlerp): the DPT head's shapes, gaps,
+    // one pixel, a full tile, KMAX channels
+    run_hlerp(72, 32, 126, 16, 16);
+    run_hlerp(9, 64, 18, 33, 34);
+    run_hlerp(36, 64, 72, 32, 32);
+    run_hlerp(1, 4, 3, 2, 3);
+    run_hlerp(128, 16, 1000, 8, 8);
+    run_hlerp(2, 2048, 4, 1024, 1024);
+    // vector add (CTRL.vadd): the fusion's row chunks, shifts about 31 (as
+    // the add's factors near 1), no shift, KMAX; then a LERP job again
+    run_vadd(64, 40, 31, 30);
+    run_vadd(2016, 2016, 32, 31);
+    run_vadd(4, 2, 0, 1);
+    run_vadd(2048, 1100, 31, 33);
+    run_lerp(64, 40, 147);
     stats_addr = S_BASE;
     run_gemm(20, 64, 30);    run_requant(20, 30);
     run_requant_ostats(82, 30, 1, 0, 1);

@@ -107,6 +107,7 @@ void dav2_zero16(int16_t *dst, size_t n)
  * activations, the q/k/v of one attention head -- is copied here first.
  * Users never overlap in time, so one buffer serves them all. */
 int16_t dav2_scratch[DAV2_SCRATCH_ELEMS] __attribute__((aligned(16)));
+uint8_t dav2_boot_pool[DAV2_BOOT_POOL] __attribute__((aligned(16)));
 
 #define PROF_LAP(b)       do { uint64_t prof_t1 = dav2_cycles(); \
                                dav2_prof_add((b), prof_t1 - prof_t0); \
@@ -631,7 +632,7 @@ void dav2_qgemm_ex(const dav2_tensor_t *a, const dav2_qw_t *wt,
  * blob's, fixed for the program's life. */
 static void qgemm_exps(const dav2_qw_t *wt, int *es_out, int *eb_out)
 {
-    enum { NE = 256 };
+    enum { NE = 128 };
     static struct { const dav2_xf_t *s; int m, es, eb; } cache[NE];
     unsigned h = (unsigned)(((uintptr_t)wt->s >> 3) ^ (uintptr_t)wt->m) & (NE - 1u);
     for (unsigned i = 0; i < NE; i++, h = (h + 1u) & (NE - 1u)) {
@@ -1985,7 +1986,8 @@ static void add_range(const dav2_tensor_t *a, const dav2_tensor_t *b, dav2_tenso
 static int add_step(dav2_producer_t *pr)
 {
     dav2_add_t *st = (dav2_add_t *)pr;
-    if (st->e >= st->total)
+    /* with the VADD job the rows are the block's (add_need) */
+    if (st->e >= st->total || st->hw)
         return 0;
     const uint64_t t0 = dav2_cycles();
     int e1 = st->e + st->step_elems;
@@ -1999,6 +2001,35 @@ static int add_step(dav2_producer_t *pr)
     dav2_prof_add(DAV2_PROF_ADD_RELU, dav2_cycles() - t0);
     dav2_producer_cycles += dav2_cycles() - t0;
     return st->e < st->total;
+}
+
+/* The rows a tile needs (dav2_producer_need): VADD jobs of up to 2048
+ * elements, the CPU's add where a job is declined or fails. The waits'
+ * steps (add_step) stay on the CPU. */
+static void add_need(dav2_producer_t *pr, int npix)
+{
+    dav2_add_t *st = (dav2_add_t *)pr;
+    int e_end = npix * st->out->c;
+    if (e_end > st->total) e_end = st->total;
+    while (st->e < e_end) {
+        /* claim the range first: the waits' steps (add_step) go on after it */
+        const int e0 = st->e;
+        int e1 = e0 + 2048;
+        if (e1 > e_end) e1 = e_end;
+        const int n = e1 - e0;
+        st->e = e1;
+        const uint64_t t0 = dav2_cycles();
+        if (!(st->hw && (n & 3) == 0
+              && dav2_accel_vadd_async(st->a->v + e0, st->b->v + e0, st->out->v + e0, n,
+                                       st->ma, st->sa, st->mb, st->sb, &st->omax)
+              && dav2_accel_finish()))
+            add_range(st->a, st->b, st->out, st->wide, st->small, st->ma, st->sa, st->mb, st->sb,
+                      e0, e1, &st->omax);
+        dav2_producer_cycles += dav2_cycles() - t0;
+    }
+    pr->done_pix = st->e / st->out->c;
+    if (st->e >= st->total)
+        st->out->amax_q = st->omax;
 }
 
 void dav2_add_begin(dav2_add_t *st, const dav2_tensor_t *a, const dav2_tensor_t *b,
@@ -2047,6 +2078,11 @@ void dav2_add_begin(dav2_add_t *st, const dav2_tensor_t *a, const dav2_tensor_t 
     add_params(amax_a, a->scale, amax_b, b->scale, &st->out_scale, &st->ma, &st->sa, &st->mb, &st->sb);
 
     st->small = amax_a <= 16383 && amax_b <= 16383;
+    /* the VADD job for the rows a tile needs, when the block has it */
+    st->hw = st->wide && dav2_accel_vadd_ok() && st->ma >= 0 && st->mb >= 0
+          && st->sa >= 0 && st->sa <= 63 && st->sb >= 0 && st->sb <= 63;
+    if (st->hw)
+        st->base.need = add_need;
     out->n = a->n;
     out->c = a->c;
     out->scale = st->out_scale;
@@ -2377,7 +2413,9 @@ static int interp_step(dav2_producer_t *pr)
 static int interp_lerp_step(dav2_producer_t *pr)
 {
     dav2_interp_t *s = (dav2_interp_t *)pr;
-    if (s->hs >= s->h)
+    /* with the HLERP job the rows are the block's (interp_lerp_need): a
+     * row on the CPU is longer than most jobs it would wait for */
+    if (s->hs >= s->h || s->htab)
         return 0;
     const uint64_t t0 = dav2_cycles();
     interp_row_h(s->in->v + (size_t)s->hs * s->w * s->C, s->C, s->ow, s->x0a, s->x1a,
@@ -2396,8 +2434,22 @@ static void interp_lerp_need(dav2_producer_t *pr, int npix)
     const size_t rowlen = s->rowlen;
     while (s->i < rows) {
         const int i = s->i, y0 = s->y0a[i], y1 = s->y1a[i], wy = s->wya[i];
-        while (s->hs <= y1 && interp_lerp_step(pr))
-            ;
+        while (s->hs <= y1 && s->hs < s->h) {
+            /* the horizontal row on the block (HLERP job), or on the CPU;
+             * claimed first, so the waits' steps go on with the next rows */
+            const int r = s->hs++;
+            if (s->htab && dav2_accel_hlerp_async(s->in->v + (size_t)r * s->w * s->C,
+                                                  (uint32_t)s->C * 2u, s->w, s->C, s->htab,
+                                                  s->ow, s->H + (size_t)r * rowlen,
+                                                  (uint32_t)s->C * 2u)
+                && dav2_accel_finish())
+                continue;
+            const uint64_t t0 = dav2_cycles();
+            interp_row_h(s->in->v + (size_t)r * s->w * s->C, s->C, s->ow, s->x0a, s->x1a,
+                         s->wxa, s->H + (size_t)r * rowlen, s->wide);
+            dav2_prof_add(DAV2_PROF_INTERP, dav2_cycles() - t0);
+            dav2_producer_cycles += dav2_cycles() - t0;
+        }
         const int16_t *t = s->H + (size_t)y0 * rowlen;
         const int16_t *b = t + rowlen;              /* y0 + 1 (spare row if wy = 0) */
         int16_t *o = s->out->v + (size_t)i * rowlen;
@@ -2495,6 +2547,15 @@ int dav2_interp_begin(dav2_interp_t *s, const dav2_tensor_t *in, int h, int w,
             s->chunk = (int)(((s->rowlen + nch - 1) / nch + 3) & ~(size_t)3);
             s->base.step = interp_lerp_step;
             s->base.need = interp_lerp_need;
+            /* the HLERP job's table: x0 | x1 << 16, 0, wx per output pixel */
+            if (dav2_accel_hlerp_ok() && w <= 128 && ow <= 1024) {
+                s->htab = (int32_t *)dav2_arena_alloc((size_t)ow * 3 * sizeof(int32_t));
+                for (int j = 0; s->htab && j < ow; j++) {
+                    s->htab[3 * j] = x0a[j] | (x1a[j] << 16);
+                    s->htab[3 * j + 1] = 0;
+                    s->htab[3 * j + 2] = wxa[j];
+                }
+            }
         } else {
             dav2_arena_release(mark);
         }

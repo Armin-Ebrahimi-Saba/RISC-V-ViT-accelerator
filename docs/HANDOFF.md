@@ -10,7 +10,7 @@ detail.
 | when things happen, and the complete numbered flow of a frame | `DATAFLOW.md` |
 | what went wrong and how each thing was found | `DEBUGGING.md` |
 | the memory bugs explained with no background assumed | `DDR3_FOR_BEGINNERS.md` |
-| how the frame got 11.4x faster and what is left | `PERFORMANCE.md` |
+| how the frame got 65x faster and what is left | `PERFORMANCE.md` |
 | rules to carry to the next project | `LESSONS.md` |
 | how to build, simulate, and run | `../CLAUDE.md` § Run |
 
@@ -39,18 +39,19 @@ and beta are folded into proj0..3. The engine rejects other versions.
 kept as `dav2_weights_f32.bin`); it needs the checkpoint for the fold (the
 Hugging Face cache, or `--ckpt`). `export_dav2.py` calls it itself.
 
-**Rounds eight to thirty-two are not measured on the board yet.** The board was
-not connected. Their changes are verified on the PC (host build,
-accelerator emulator, 11 test images) and estimated with
-`tools/cyclemodel/` (`PERFORMANCE.md` §6): about 1.31 s per frame
-(the model now includes the accelerator's job times; it is 4 % high for
-the measured round seven). The next
-board run must confirm the frame time, that the output is bit-exact with
-`dav2_host_emu` (since round twenty, `dav2_host` differs slightly: it keeps
-the CPU softmax, see `PERFORMANCE.md`), and that the boot self-test prints
-`DAV2_SELFTEST c1bf94c1`.
-Round twelve changes the hardware (lookup table and int16 input in the
-requantisation job): program the new bitstream first. The boot log must
+**Rounds eight to thirty-three are measured on the board.** The frame
+takes 1.42 to 1.45 s (70.9 to 72.4 Mcycles at 50 MHz). The output is
+bit-exact with `dav2_host_emu` on the demo photograph and the road scene.
+Since round twenty, `dav2_host` differs slightly, because it keeps the CPU
+softmax (see `PERFORMANCE.md`). The correlation with the PyTorch reference
+is 0.9999 (demo) and 1.0000 (road). The boot self-test prints
+`DAV2_SELFTEST c1bf94c1`. The boot log shows 21 accelerator self-tests,
+all "ok": the matrix product, gather, tap reuse, gather-ReLU, add/ReLU,
+lookup table, interpolating table, int16 input, int16 weights, weight
+shift, row statistics, row sums, LERP, result RAM, attention result RAM,
+transposition, LayerNorm, range, softmax, HLERP and VADD. The accelerator
+reports about 2370 jobs per frame, 1624 of them overlapped with CPU work.
+`tools/cyclemodel/` estimates 66.0 Mcycles; the board is 7 to 10 % slower. The boot log must
 show "lookup-table self-test ok", "int16-input self-test ok" and
 "int16-weight self-test ok" (round thirteen), "row-statistics self-test ok"
 (round fourteen), "result-RAM self-test ok" (round sixteen), "tap-reuse
@@ -66,14 +67,14 @@ thirty-two change the hardware: program the new bitstream first.
 
 | Measurement | Value |
 |---|---|
-| Frame time | 7.20 s (0.360 G cycles at 50 MHz); was 93.6 s |
-| Frames per second | 0.139 |
-| Weight load (once per session, JTAG) | ~66 s at 0.37 MB/s |
+| Frame time | 1.42 to 1.45 s (70.9 to 72.4 M cycles at 50 MHz); was 93.6 s |
+| Frames per second | 0.69 to 0.71 |
+| Weight load (once per session, JTAG) | 66 to 90 s at 0.28 to 0.37 MB/s |
 | Image in / result out | 0.3 s / 0.36 s over the JTAG system bus |
-| Accelerator | 128 rows per tile, 8 reads in flight, 2.1 cycles/beat, 0 retries per frame |
-| Accelerator jobs | 1268 per frame, 585 overlapped with CPU work |
-| Timing, last build | pnr WNS +0.264 ns, WHS +0.025 ns, 0 failing (round fourteen's bitstream, not yet run on the board) |
-| Resources | LUT 19.5 %, BRAM 56.6 %, DSP 20.4 % (round fourteen; the measured rounds had LUT 18.9 %, BRAM 54.4 %) |
+| Accelerator | 128 rows per tile, 8 reads in flight, 1.5 cycles/beat, 0 retries per frame |
+| Accelerator jobs | about 2370 per frame, 1624 overlapped with CPU work |
+| Timing, last build | pnr WNS +0.115 ns, WHS +0.022 ns, 0 failing (round thirty-three) |
+| Resources | LUT 40.0 % (LUTRAM 15.6 %), BRAM 91.9 % (335.5 tiles), DSP 43.8 % (round thirty-three) |
 
 Three defects were found and fixed in the platform's DDR3 path. None was in
 the accelerator or the model code. They are described fully in

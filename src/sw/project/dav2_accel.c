@@ -120,6 +120,8 @@
 #define CTRL_MSUMS    0x2000000u
 #define CTRL_NPARAM   0x4000000u
 #define CTRL_SAT16    0x8000000u
+#define CTRL_HLERP    0x10000000u
+#define CTRL_VADD     0x20000000u
 
 #define STATUS_BUSY 0x1u
 #define STATUS_DONE 0x2u
@@ -168,6 +170,8 @@ static int      accel_tp_ok = 1;       /* the transposition job, cleared by its 
 static int      accel_ln_ok;           /* CAPS bit 23, cleared if its self-test fails */
 static int      accel_rng_ok;          /* CAPS bit 22, cleared if its self-test fails */
 static int      accel_smx_ok;          /* CAPS bit 21, cleared if its self-test fails */
+static int      accel_hlerp_ok;        /* CAPS bit 20, cleared if its self-test fails */
+static int      accel_vadd_ok;         /* CAPS bit 20 as well, its own self-test */
 static int32_t *accel_rq_msums;        /* the next requantisation writes column sums */
 /* the range unit: armed for the next GEMM operation, on while it runs */
 static dav2_accel_rng_t accel_rng_cfg;
@@ -222,7 +226,9 @@ int dav2_accel_init(void)
 
     uint32_t caps = REG32(GEMM_CAPS);
     accel_nrows = caps & 0xffu;
-    accel_kmax  = (caps >> 8) & 0x1fffu;          /* bits 23..21: LayerNorm, range, softmax */
+    accel_kmax  = (caps >> 8) & 0xfffu;           /* bits 23..20: LayerNorm, range, softmax, HLERP */
+    accel_hlerp_ok = (int)((caps >> 20) & 1u);
+    accel_vadd_ok = accel_hlerp_ok;
     accel_ln_ok = (int)((caps >> 23) & 1u);
     accel_rng_ok = (int)((caps >> 22) & 1u);
     accel_smx_ok = (int)((caps >> 21) & 1u);
@@ -1064,7 +1070,7 @@ int dav2_accel_ln_b(int N, int C, int16_t *out, uint32_t out_pitch, int32_t fm, 
 int dav2_accel_transpose16_async(const int16_t *in, uint32_t in_pitch, int N, int M,
                                  int16_t *out, int out_stride)
 {
-    enum { TP_MAX = 256 };
+    enum { TP_MAX = 128 };
     static int32_t par[3 * TP_MAX] __attribute__((aligned(4)));
     static int32_t amax_sink;
     if (!dav2_accel_init() || !accel_a16_ok || !accel_tp_ok || N < 2 || M < 2 || (N & 1)
@@ -1121,6 +1127,74 @@ int dav2_accel_qgemm_async(const dav2_tensor_t *a, const dav2_qw_t *wt, int32_t 
 int dav2_accel_rng_ok(void) { return dav2_accel_init() && accel_rng_ok; }
 
 int dav2_accel_smx_ok(void) { return dav2_accel_init() && accel_smx_ok; }
+
+int dav2_accel_hlerp_ok(void) { return dav2_accel_init() && accel_hlerp_ok; }
+
+int dav2_accel_vadd_ok(void) { return dav2_accel_init() && accel_vadd_ok; }
+
+int dav2_accel_vadd_async(const int16_t *a, const int16_t *b, int16_t *out, int n,
+                          int32_t ma, int sa, int32_t mb, int sb, int32_t *amax)
+{
+    if (!dav2_accel_init() || !accel_vadd_ok || n < 4 || (n & 3) || (unsigned)n > accel_kmax
+        || ma < 0 || mb < 0 || sa < 0 || sa > 63 || sb < 0 || sb > 63 || !amax
+        || ((((uintptr_t)a) | ((uintptr_t)b) | ((uintptr_t)out)) & 3u))
+        return 0;
+    if (!dav2_accel_finish())
+        return 0;
+    REG32(GEMM_A_ADDR)   = (uint32_t)(uintptr_t)a;
+    REG32(GEMM_A_STRIDE) = (uint32_t)((uintptr_t)b - (uintptr_t)a);   /* row b, modulo 2^32 */
+    REG32(GEMM_W_ADDR)   = (uint32_t)(uintptr_t)a;   /* an older block would read a small GEMM */
+    REG32(GEMM_W_STRIDE) = 0u;
+    REG32(GEMM_C_ADDR)   = (uint32_t)(uintptr_t)out;
+    REG32(GEMM_C_STRIDE) = 0u;
+    REG32(GEMM_S_ADDR)   = 0u;
+    REG32(GEMM_K_LEN)    = (uint32_t)n;
+    REG32(GEMM_M_LEN)    = 1u;
+    REG32(GEMM_N_ROWS)   = 2u;
+    REG32(GEMM_ADD_MX)   = (uint32_t)ma;
+    REG32(GEMM_ADD_MH)   = (uint32_t)mb;
+    REG32(GEMM_ADD_SH)   = ((uint32_t)sb << 8) | (uint32_t)sa;
+    REG32(GEMM_CTRL)     = CTRL_START | CTRL_LERP | CTRL_VADD;
+    accel_defer = 1;
+    const int r = accel_maybe_defer(1, (unsigned long)n + (unsigned long)n / 2u, amax) ? 2 : 1;
+    accel_defer = 0;
+    if (r == 1) {
+        if (!accel_wait_simple("vadd"))
+            return 0;
+        const int32_t v = (int32_t)REG32(GEMM_RQ_AMAX);
+        if (v > *amax) *amax = v;
+    }
+    return r;
+}
+
+int dav2_accel_hlerp_async(const int16_t *src, uint32_t src_pitch, int w, int C,
+                           const int32_t *tab, int ow, int16_t *out, uint32_t out_pitch)
+{
+    if (!dav2_accel_init() || !accel_hlerp_ok || w < 1 || w > (int)accel_nrows || C < 2 || (C & 1)
+        || (unsigned)C > accel_kmax || ow < 1 || ow > (int)(accel_kmax / 2u)
+        || src_pitch < (uint32_t)C * 2u || out_pitch < (uint32_t)C * 2u
+        || ((((uintptr_t)src) | ((uintptr_t)tab) | ((uintptr_t)out) | src_pitch | out_pitch) & 3u))
+        return 0;
+    if (!dav2_accel_finish())
+        return 0;
+    REG32(GEMM_A_ADDR)   = (uint32_t)(uintptr_t)src;
+    REG32(GEMM_A_STRIDE) = src_pitch;
+    REG32(GEMM_P_ADDR)   = (uint32_t)(uintptr_t)tab;
+    REG32(GEMM_C_ADDR)   = (uint32_t)(uintptr_t)out;
+    REG32(GEMM_C_STRIDE) = out_pitch;
+    REG32(GEMM_K_LEN)    = (uint32_t)C;
+    REG32(GEMM_M_LEN)    = (uint32_t)ow;
+    REG32(GEMM_N_ROWS)   = (uint32_t)w;
+    REG32(GEMM_S_ADDR)   = 0u;
+    REG32(GEMM_CTRL)     = CTRL_START | CTRL_REQUANT | CTRL_HLERP;
+    accel_defer = 1;
+    const int r = accel_maybe_defer(1, 3ul * (unsigned long)ow + (unsigned long)w * C / 2u
+                                       + (unsigned long)ow * C / 2u, 0) ? 2 : 1;
+    accel_defer = 0;
+    if (r == 1 && !accel_wait_simple("hlerp"))
+        return 0;
+    return r;
+}
 
 int dav2_accel_exp_async(const int32_t *acc, uint32_t cr_base, int N, int M,
                          const int32_t *params, int16_t *out, int out_stride,
@@ -1301,10 +1375,23 @@ int dav2_accel_qgemm(const dav2_tensor_t *a, const dav2_qw_t *wt, int32_t *acc,
 #define CHK_K 64
 #define CHK_M 6
 
-static int16_t chk_a[CHK_N * CHK_K]   __attribute__((aligned(4)));
-static int8_t  chk_w[CHK_M * CHK_K]   __attribute__((aligned(4)));
-static int32_t chk_hw[CHK_M * CHK_N];
-static int32_t chk_sw[CHK_M * CHK_N];
+/* The self-tests' data live in the boot pool (dav2_boot_pool, shared with
+ * the kernel self-test, which has finished by then): BRAM is short. */
+static int16_t *chk_a;
+static int8_t  *chk_w;
+static int32_t *chk_hw, *chk_sw;
+static size_t   chk_off;
+/* n bytes of the boot pool, zeroed (as static data would be) */
+static void *chk_mem(size_t n)
+{
+    n = (n + 15u) & ~(size_t)15u;
+    if (chk_off + n > DAV2_BOOT_POOL)
+        return 0;
+    uint8_t *p = dav2_boot_pool + chk_off;
+    chk_off += n;
+    memset(p, 0, n);
+    return p;
+}
 
 static uint32_t chk_rand(uint32_t *s)
 {
@@ -1511,7 +1598,7 @@ static int32_t chk_sat(int64_t v) { return v > 8191 ? 8191 : v < -8191 ? -8191 :
 static int accel_check_epilogue(void)
 {
     enum { N = 20, M = 8 };
-    static int32_t par[3 * M] __attribute__((aligned(4)));
+    int32_t *par = (int32_t *)chk_mem((size_t)(3 * M) * sizeof(int32_t));
     int32_t *acc = chk_sw;                      /* M x N int32 */
     int16_t *x   = chk_a;                       /* N x M int16 */
     int16_t *out = chk_a + 256;                 /* N x M int16 */
@@ -1568,7 +1655,7 @@ static int accel_check_lut(void)
     if (!accel_lut_ok)
         return 0;                      /* an older bitstream: GELU on the CPU */
     enum { N = 20, M = 8 };
-    static int32_t par[3 * M] __attribute__((aligned(4)));
+    int32_t *par = (int32_t *)chk_mem((size_t)(3 * M) * sizeof(int32_t));
     int32_t *acc = chk_sw;
     int16_t *out = chk_a;
     int16_t *tab = dav2_scratch;       /* 16384 int16 */
@@ -1693,8 +1780,8 @@ static int accel_check_attcr(void)
     if (!accel_w16_ok)
         return 0;
     enum { N = 20, K = 64, M = 8, OS = 10 };
-    static int32_t par[3 * M] __attribute__((aligned(4)));
-    static int32_t st[2 * M] __attribute__((aligned(4)));
+    int32_t *par = (int32_t *)chk_mem((size_t)(3 * M) * sizeof(int32_t));
+    int32_t *st = (int32_t *)chk_mem((size_t)(2 * M) * sizeof(int32_t));
     int16_t *a   = chk_a;              /* N x K */
     int16_t *w   = chk_a + N * K;      /* M x K */
     int16_t *out = w + M * K;          /* N x OS */
@@ -1743,6 +1830,86 @@ static int accel_check_attcr(void)
     return 0;
 }
 
+/* The VADD job: 24 int16 of a and b (b before a in memory), against the
+ * CPU's add, with the shifts of factors near 1; the word after untouched. */
+static int accel_check_vadd(void)
+{
+    if (!accel_vadd_ok)
+        return 0;
+    enum { NV = 24 };
+    int16_t *b = chk_a, *a = chk_a + 40, *out = chk_a + 80;
+    uint32_t seed = 0x1f83d9abu;
+    for (int i = 0; i < 80; i++)
+        chk_a[i] = (int16_t)((int32_t)(chk_rand(&seed) % 16383u) - 8191);
+    for (int i = 0; i < NV + 2; i++)
+        out[i] = 0x5a5a;
+    const int32_t ma = (int32_t)(0x40000000u + chk_rand(&seed) % 0x3fffffffu);
+    const int32_t mb = (int32_t)(0x40000000u + chk_rand(&seed) % 0x3fffffffu);
+    const int sa = 31, sb = 32;
+    int32_t amax = 0;
+    int ok = dav2_accel_vadd_async(a, b, out, NV, ma, sa, mb, sb, &amax) && dav2_accel_finish();
+    int bad = 0;
+    int32_t emax = 0;
+    for (int i = 0; ok && i < NV; i++) {
+        const int32_t e = chk_sat((int32_t)chk_apply(a[i], ma, sa) + (int32_t)chk_apply(b[i], mb, sb));
+        if (out[i] != e) bad++;
+        if ((e < 0 ? -e : e) > emax) emax = e < 0 ? -e : e;
+    }
+    if (ok && (out[NV] != 0x5a5a || out[NV + 1] != 0x5a5a || amax != emax)) bad++;
+    if (!ok) {
+        printf("GEMM accelerator: VADD self-test could not run\n");
+        accel_vadd_ok = 0;
+    } else if (bad) {
+        printf("GEMM accelerator: VADD SELF-TEST FAILED (%d), on the CPU\n", bad);
+        accel_vadd_ok = 0;
+    } else {
+        printf("GEMM accelerator: VADD self-test ok\n");
+    }
+    return 0;
+}
+
+/* The HLERP job: 5 source pixels of 6 channels (pixels 4 words apart) to 9
+ * output pixels (5 words apart), against the CPU; the gaps untouched. */
+static int accel_check_hlerp(void)
+{
+    if (!accel_hlerp_ok)
+        return 0;
+    enum { W = 5, C = 6, OW = 9, IP = 4, OP = 5 };
+    int32_t *tab = (int32_t *)chk_mem((size_t)(3 * OW) * sizeof(int32_t));
+    int16_t *src = chk_a, *out = chk_a + W * IP * 2;
+    uint32_t seed = 0x9b05688cu;
+    for (int i = 0; i < W * IP * 2; i++)
+        src[i] = (int16_t)((int32_t)(chk_rand(&seed) % 16383u) - 8191);
+    for (int i = 0; i < OW * OP * 2; i++)
+        out[i] = 0x5a5a;
+    for (int j = 0; j < OW; j++) {
+        const int num = j * (W - 1), den = OW - 1, x0 = num / den;
+        const int x1 = x0 + 1 < W ? x0 + 1 : W - 1;
+        tab[3 * j] = x0 | (x1 << 16);
+        tab[3 * j + 1] = 0;
+        tab[3 * j + 2] = ((num % den) * 512 + den) / (2 * den);
+    }
+    int ok = dav2_accel_hlerp_async(src, IP * 4u, W, C, tab, OW, out, OP * 4u) && dav2_accel_finish();
+    int bad = 0;
+    for (int j = 0; ok && j < OW; j++)
+        for (int c = 0; c < OP * 2; c++) {
+            const int32_t x0 = tab[3 * j] & 0xffff, x1 = tab[3 * j] >> 16, wx = tab[3 * j + 2];
+            const int32_t e = c < C ? (src[x0 * IP * 2 + c] * (256 - wx) + src[x1 * IP * 2 + c] * wx) >> 8
+                                    : 0x5a5a;
+            if (out[j * OP * 2 + c] != e) bad++;
+        }
+    if (!ok) {
+        printf("GEMM accelerator: HLERP self-test could not run\n");
+        accel_hlerp_ok = 0;
+    } else if (bad) {
+        printf("GEMM accelerator: HLERP SELF-TEST FAILED (%d), on the CPU\n", bad);
+        accel_hlerp_ok = 0;
+    } else {
+        printf("GEMM accelerator: HLERP self-test ok\n");
+    }
+    return 0;
+}
+
 /* The softmax's normalisation: a P^T of 10 keys by 6 queries (rows 4 words
  * apart), its column sums (CTRL.msums on a table-less int16 job) and the
  * normalisation with one parameter row per query and 15-bit saturation. */
@@ -1751,7 +1918,8 @@ static int accel_check_smx(void)
     if (!accel_smx_ok || !accel_a16_ok)
         return 0;
     enum { M = 10, N = 6, IP = 4, OS = 12 };
-    static int32_t par[3 * N], sums[M + 1];
+    int32_t *par = (int32_t *)chk_mem((size_t)(3 * N) * sizeof(int32_t));
+    int32_t *sums = (int32_t *)chk_mem((size_t)(M + 1) * sizeof(int32_t));
     int16_t *pt = chk_a, *out = chk_a + M * IP * 2;
     uint32_t seed = 0x510e527fu;
     for (int i = 0; i < M * IP * 2; i++)
@@ -1776,7 +1944,7 @@ static int accel_check_smx(void)
             if (out[n * OS + m] != e) bad++;
         }
     /* the column sums, of an identity job over the same input */
-    static int32_t idp[3 * N];
+    int32_t *idp = (int32_t *)chk_mem((size_t)(3 * N) * sizeof(int32_t));
     for (int n = 0; n < N; n++) { idp[3 * n] = 1 << 30; idp[3 * n + 1] = 30; idp[3 * n + 2] = 0; }
     if (ok) {
         dav2_rq_epi_t epi;
@@ -1815,9 +1983,11 @@ static int accel_check_rng(void)
     if (!accel_rng_ok)
         return 0;
     enum { N = 20, K = 64, M = 30 };
-    static dav2_xf_t s[M], b[M];
-    static int32_t acc[M * N], par[3 * M];
-    static int16_t out[N * M];
+    dav2_xf_t *s = (dav2_xf_t *)chk_mem((size_t)(M) * sizeof(dav2_xf_t));
+    dav2_xf_t *b = (dav2_xf_t *)chk_mem((size_t)(M) * sizeof(dav2_xf_t));
+    int32_t *acc = (int32_t *)chk_mem((size_t)(M * N) * sizeof(int32_t));
+    int32_t *par = (int32_t *)chk_mem((size_t)(3 * M) * sizeof(int32_t));
+    int16_t *out = (int16_t *)chk_mem((size_t)(N * M) * sizeof(int16_t));
     int16_t *a = chk_a;                 /* N x K */
     int8_t  *w = (int8_t *)(chk_a + N * K);
     uint32_t seed = 0x6a09e667u;
@@ -1903,8 +2073,10 @@ static int accel_check_ln(void)
     if (!accel_ln_ok)
         return 0;
     enum { N = 5, C = 12, XP = 16, OP = 14 };
-    static int32_t tp[3 * N], g[C], b[C] __attribute__((aligned(4)));
-    static int16_t zq[N * C];
+    int32_t *tp = (int32_t *)chk_mem((size_t)(3 * N) * sizeof(int32_t));
+    int32_t *g = (int32_t *)chk_mem((size_t)(C) * sizeof(int32_t));
+    int32_t *b = (int32_t *)chk_mem((size_t)(C) * sizeof(int32_t));
+    int16_t *zq = (int16_t *)chk_mem((size_t)(N * C) * sizeof(int16_t));
     int16_t *x = chk_a, *out = chk_a + N * XP;
     uint32_t seed = 0x3c6ef372u;
     for (int i = 0; i < N * XP; i++)
@@ -2013,7 +2185,7 @@ static int accel_check_onchip(void)
     if (!accel_onchip_ok)
         return 0;
     enum { N = 20, K = 64, M = 8 };
-    static int32_t par[3 * M] __attribute__((aligned(4)));
+    int32_t *par = (int32_t *)chk_mem((size_t)(3 * M) * sizeof(int32_t));
     int16_t *a   = chk_a;              /* N x K */
     int16_t *out = chk_a + N * K;      /* N x M */
     int8_t  *w   = (int8_t *)(chk_a + N * K + N * M);   /* M x K */
@@ -2072,8 +2244,8 @@ static int accel_check_ostats(void)
     if (!accel_ostats_ok)
         return 0;
     enum { N = 20, M = 8 };
-    static int32_t par[3 * M] __attribute__((aligned(4)));
-    static uint32_t st[N] __attribute__((aligned(4)));
+    int32_t *par = (int32_t *)chk_mem((size_t)(3 * M) * sizeof(int32_t));
+    uint32_t *st = (uint32_t *)chk_mem((size_t)(N) * sizeof(uint32_t));
     int16_t *in  = chk_a;              /* M x N int16 */
     int16_t *out = chk_a + 256;        /* N x M int16 */
     uint32_t seed = 0x7feb352du;
@@ -2147,9 +2319,9 @@ static int accel_check_osums(void)
         return 0;
     }
     enum { N = 20, M = 8 };
-    static int32_t par[3 * M] __attribute__((aligned(4)));
-    static int32_t acc[M * N] __attribute__((aligned(4)));
-    static uint32_t st[4 * N] __attribute__((aligned(4)));
+    int32_t *par = (int32_t *)chk_mem((size_t)(3 * M) * sizeof(int32_t));
+    int32_t *acc = (int32_t *)chk_mem((size_t)(M * N) * sizeof(int32_t));
+    uint32_t *st = (uint32_t *)chk_mem((size_t)(4 * N) * sizeof(uint32_t));
     int16_t *out = chk_a;              /* N x M int16 */
     uint32_t seed = 0x2c1b3c6du;
     for (int i = 0; i < M * N; i++)
@@ -2204,7 +2376,7 @@ static int accel_check_w16(void)
     int16_t *a = chk_a;                /* N x K */
     int16_t *w = chk_a + N * K;        /* M x K */
     int32_t *acc = chk_sw;             /* M x N */
-    static int32_t st[2 * M] __attribute__((aligned(4)));
+    int32_t *st = (int32_t *)chk_mem((size_t)(2 * M) * sizeof(int32_t));
     uint32_t seed = 0x1b873593u;
     for (int i = 0; i < N * K; i++)
         a[i] = (int16_t)((int32_t)(chk_rand(&seed) % 16383u) - 8191);
@@ -2275,7 +2447,7 @@ static int accel_check_a16(void)
     if (!accel_a16_ok)
         return 0;                      /* an older bitstream: LayerNorm on the CPU */
     enum { N = 20, M = 8 };
-    static int32_t par[3 * M] __attribute__((aligned(4)));
+    int32_t *par = (int32_t *)chk_mem((size_t)(3 * M) * sizeof(int32_t));
     int16_t *in  = chk_a;              /* M x N int16 */
     int16_t *out = chk_a + 256;        /* N x M int16 */
     uint32_t seed = 0x3579bdfu;
@@ -2344,6 +2516,11 @@ int dav2_accel_check(void)
 {
     if (!dav2_accel_init())
         return 0;
+    chk_off = 0;
+    chk_a  = (int16_t *)chk_mem((size_t)CHK_N * CHK_K * sizeof(int16_t));
+    chk_w  = (int8_t *)chk_mem((size_t)CHK_M * CHK_K);
+    chk_hw = (int32_t *)chk_mem((size_t)CHK_M * CHK_N * sizeof(int32_t));
+    chk_sw = (int32_t *)chk_mem((size_t)CHK_M * CHK_N * sizeof(int32_t));
 
     uint32_t seed = 0x1234567u;
     for (int i = 0; i < CHK_N * CHK_K; i++)
@@ -2405,6 +2582,10 @@ int dav2_accel_check(void)
         bad = accel_check_rng();
     if (!bad)
         bad = accel_check_smx();
+    if (!bad)
+        bad = accel_check_hlerp();
+    if (!bad)
+        bad = accel_check_vadd();
     return bad;
 }
 
@@ -2498,6 +2679,14 @@ int dav2_accel_grelu_ok(void) { return 0; }
 int dav2_accel_wsh_ok(void) { return 0; }
 int dav2_accel_rng_ok(void) { return 0; }
 int dav2_accel_smx_ok(void) { return 0; }
+int dav2_accel_hlerp_ok(void) { return 0; }
+int dav2_accel_vadd_ok(void) { return 0; }
+int dav2_accel_vadd_async(const int16_t *a, const int16_t *b, int16_t *out, int n,
+                          int32_t ma, int sa, int32_t mb, int sb, int32_t *amax)
+{ (void)a;(void)b;(void)out;(void)n;(void)ma;(void)sa;(void)mb;(void)sb;(void)amax; return 0; }
+int dav2_accel_hlerp_async(const int16_t *src, uint32_t src_pitch, int w, int C,
+                           const int32_t *tab, int ow, int16_t *out, uint32_t out_pitch)
+{ (void)src;(void)src_pitch;(void)w;(void)C;(void)tab;(void)ow;(void)out;(void)out_pitch; return 0; }
 int dav2_accel_exp_async(const int32_t *acc, uint32_t cr_base, int N, int M,
                          const int32_t *params, int16_t *out, int out_stride,
                          const int16_t *lut, int lut_load, int32_t *msums)

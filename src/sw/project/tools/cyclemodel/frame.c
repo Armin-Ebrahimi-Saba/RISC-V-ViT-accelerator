@@ -82,7 +82,7 @@ static void start_job_at(uint64_t cyc, uintptr_t site)
         idle_before[job_kind] += now0 - busy_until;
         /* by call site (IDLE_SITES=n in emu.py prints the largest) */
         MMIO[7] = 1;
-        MMIO[3] = (uint32_t)site; MMIO[4] = (uint32_t)(now0 - busy_until);
+        MMIO[3] = 0x1000000u + (uint32_t)site; MMIO[4] = (uint32_t)(now0 - busy_until);
         MMIO[7] = 0;
     }
     acc_time[job_kind] += cyc;
@@ -137,6 +137,39 @@ static uint64_t gemm_core(int N, int K, int M, int w16, int onchip, int rk, int 
         c += (uint64_t)M * (row + (onchip ? (uint64_t)nt / 4 + 2 : (uint64_t)(nt + 2) * BEAT / 10));
     }
     return c;
+}
+/* one tile of a GEMM (rows n0 .. n0+nt-1), as gemm_core counts it */
+static uint64_t gemm_tile(int n0, int nt, int K, int M, int onchip, int rk, int ow)
+{
+    uint64_t mac = (uint64_t)K / MACW, bus = (uint64_t)K / 4 * BEAT / 10;
+    uint64_t row = (mac > bus ? mac : bus) + PIPE;
+    const uint64_t full = (uint64_t)K / 2 * BEAT / 10;
+    uint64_t reused = full;
+    if (rk > 1) {
+        uint64_t rd = (uint64_t)K / 2 / rk * BEAT / 10;
+        reused = (uint64_t)K / 2 > rd ? (uint64_t)K / 2 : rd;
+    }
+    uint64_t fresh = (uint64_t)nt;
+    if (rk > 1)
+        fresh = 1u + (uint64_t)((n0 + nt - 1) / ow - n0 / ow);
+    return fresh * full + ((uint64_t)nt - fresh) * reused
+         + (uint64_t)M * (row + (onchip ? (uint64_t)nt / 4 + 2 : (uint64_t)(nt + 2) * BEAT / 10));
+}
+/* A convolution tile by tile, as the driver runs it: the producer of the
+ * image (an upsampling, an add) makes the rows a tile reads first. */
+static void conv_tiles(int h, int w, int C, int k, int stride, int pad, int M, int onchip,
+                       int rk, uint64_t first_extra)
+{
+    const int ow = (w + 2 * pad - k) / stride + 1, oh = (h + 2 * pad - k) / stride + 1;
+    const int N = oh * ow, K = k * k * C;
+    for (int n0 = 0; n0 < N; n0 += 128) {
+        const int nt = N - n0 < 128 ? N - n0 : 128;
+        int iy = ((n0 + nt - 1) / ow) * stride - pad + k - 1;
+        if (iy > h - 1) iy = h - 1;
+        dav2_producer_need((iy + 1) * w);
+        job_kind = K_GEMM_CONV;
+        start_job(gemm_tile(n0, nt, K, M, onchip, rk, ow) + (n0 ? 0 : first_extra));
+    }
 }
 #ifndef RNG_C
 #define RNG_C 1                         /* the range unit and CTRL.dpar (round 31) */
@@ -221,10 +254,10 @@ int dav2_accel_conv_async(const int16_t *img, int h, int w, int C, int k, int st
 { (void)img;(void)wt;(void)acc;(void)in_relu;
   int oh = (h + 2 * pad - k) / stride + 1, ow = (w + 2 * pad - k) / stride + 1;
   int single = k * k * C <= 2048;
+  (void)oh;(void)ow;
   onchip_last = 0;
-  job_kind = K_GEMM_CONV;
-  start_job(gemm_core(oh * ow, k * k * C, M, 0, 0, (REUSE_C && stride == 1 && single) ? k : 0, ow)
-            + (single ? rng_take(M) : (rng_armed = 0)));
+  conv_tiles(h, w, C, k, stride, pad, M, 0, (REUSE_C && stride == 1 && single) ? k : 0,
+             single ? rng_take(M) : (rng_armed = 0));
   st->v = stats_buf; st->tiles = 1; return 2; }
 int dav2_accel_conv_onchip_async(const int16_t *img, int h, int w, int C, int k, int stride,
                                  int pad, const int8_t *wt, int M, dav2_accel_stats_t *st,
@@ -234,8 +267,7 @@ int dav2_accel_conv_onchip_async(const int16_t *img, int h, int w, int C, int k,
   int single = k * k * C <= 2048;
   if (!ONCHIP_C || !ONCHIP_CONV || !single || (long)oh * ow * M > CR_WORDS) return 0;
   onchip_last = 1;
-  job_kind = K_GEMM_CONV;
-  start_job(gemm_core(oh * ow, k * k * C, M, 0, 1, (REUSE_C && stride == 1) ? k : 0, ow) + rng_take(M));
+  conv_tiles(h, w, C, k, stride, pad, M, 1, (REUSE_C && stride == 1) ? k : 0, rng_take(M));
   st->v = stats_buf; st->tiles = 1; return 2; }
 int dav2_accel_gemm_raw_async(const int16_t *a, uint32_t as, const int8_t *w, uint32_t ws,
                               int32_t *acc, int N, int K, int M)
@@ -331,6 +363,27 @@ int dav2_accel_norm16_async(const int16_t *pt, uint32_t pt_pitch, int N, int M,
   job_kind = K_SMX;
   start_job(requant_cycles(N, M, 1, 0) - (uint64_t)3 * M * BEAT / 10 + (uint64_t)3 * N * BEAT / 10);
   return 2; }
+#ifndef HLERP_C
+#define HLERP_C 1                       /* the horizontal interpolation on the block (round 33) */
+#endif
+int dav2_accel_hlerp_ok(void) { return HLERP_C; }
+/* 3 table words per output pixel, the source row, the output row */
+int dav2_accel_hlerp_async(const int16_t *src, uint32_t src_pitch, int w, int C,
+                           const int32_t *tab, int ow, int16_t *out, uint32_t out_pitch)
+{ (void)src;(void)src_pitch;(void)tab;(void)out;(void)out_pitch;
+  if (!HLERP_C) return 0;
+  job_kind = K_LERP;
+  start_job((uint64_t)(3 * ow + w * C / 2 + ow * C / 2) * BEAT / 10 + 20);
+  return 2; }
+int dav2_accel_vadd_ok(void) { return HLERP_C; }
+/* two rows of n int16 in, n/2 words out, one word per cycle through the unit */
+int dav2_accel_vadd_async(const int16_t *a, const int16_t *b, int16_t *out, int n,
+                          int32_t ma, int sa, int32_t mb, int sb, int32_t *amax)
+{ (void)a;(void)b;(void)out;(void)ma;(void)sa;(void)mb;(void)sb;
+  if (!HLERP_C) return 0;
+  job_kind = K_LERP;
+  start_job((uint64_t)(n + n / 2) * BEAT / 10 + 20);
+  *amax = 8000; return 2; }
 #ifndef TP_C
 #define TP_C 1                          /* v^T by a transposition job (round 29) */
 #endif

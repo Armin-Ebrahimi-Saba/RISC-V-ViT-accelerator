@@ -147,6 +147,14 @@ int dav2_accel_exp_async(const int32_t *acc, uint32_t cr_base, int N, int M,
 int dav2_accel_norm16_async(const int16_t *pt, uint32_t pt_pitch, int N, int M,
                             const int32_t *params, int16_t *out, int out_stride)
 { (void)pt;(void)pt_pitch;(void)N;(void)M;(void)params;(void)out;(void)out_stride; return 0; }
+int dav2_accel_hlerp_ok(void) { return 0; }
+int dav2_accel_hlerp_async(const int16_t *src, uint32_t src_pitch, int w, int C,
+                           const int32_t *tab, int ow, int16_t *out, uint32_t out_pitch)
+{ (void)src;(void)src_pitch;(void)w;(void)C;(void)tab;(void)ow;(void)out;(void)out_pitch; return 0; }
+int dav2_accel_vadd_ok(void) { return 0; }
+int dav2_accel_vadd_async(const int16_t *a, const int16_t *b, int16_t *out, int n,
+                          int32_t ma, int sa, int32_t mb, int sb, int32_t *amax)
+{ (void)a;(void)b;(void)out;(void)n;(void)ma;(void)sa;(void)mb;(void)sb;(void)amax; return 0; }
 int dav2_accel_busy(void) { return 0; }
 
 static uint32_t rs = 12345;

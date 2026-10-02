@@ -220,6 +220,7 @@ typedef struct {
     int32_t ma, mb, omax;
     int sa, sb;
     dav2_xf_t out_scale;
+    int hw;                       /* the rows a tile needs: the VADD job */
 } dav2_add_t;
 void dav2_add_begin(dav2_add_t *st, const dav2_tensor_t *a, const dav2_tensor_t *b,
                     dav2_tensor_t *out, int step_pix);
@@ -240,6 +241,8 @@ typedef struct {
      * the next one to make, and the job's chunk of a row */
     int16_t *H;
     int hs, chunk;
+    /* with the HLERP job: per output pixel {x0 | x1 << 16, 0, wx} */
+    int32_t *htab;
 } dav2_interp_t;
 int dav2_interp_begin(dav2_interp_t *s, const dav2_tensor_t *in, int h, int w,
                       int oh, int ow, dav2_tensor_t *out);
@@ -299,7 +302,11 @@ void dav2_set_image(const int16_t *hwc, uint32_t scale_f32_bits);
 /* On-chip scratch buffer and word-wise copies -- see dav2_ops.c. 40 kB:
  * enough for one attention head's q, k and transposed v (3 x 82 x 64 int16)
  * plus its score row, with room for a 16-row requantisation tile. */
-#define DAV2_SCRATCH_ELEMS 20480
+#define DAV2_SCRATCH_ELEMS 16384
+/* Boot-time BRAM shared in turn by the kernel self-test (its arena and
+ * weights) and the accelerator's self-tests (their data). */
+#define DAV2_BOOT_POOL (32768 + 4608)
+extern uint8_t dav2_boot_pool[DAV2_BOOT_POOL];
 extern int16_t dav2_scratch[DAV2_SCRATCH_ELEMS];
 void dav2_copy16(int16_t *dst, const int16_t *src, size_t n);
 void dav2_zero16(int16_t *dst, size_t n);

@@ -260,6 +260,22 @@ int  dav2_accel_rng_ok(void);
  * columns M..out_stride-1 are not written. Both left running; 0 when
  * declined. */
 int dav2_accel_smx_ok(void);
+/* The HLERP job (CTRL.hlerp, CAPS bit 20): the horizontal step of a
+ * bilinear upsampling. w source pixels of C int16 channels at src (pixels
+ * src_pitch bytes apart; w <= CAPS.NROWS, C even); per output pixel j a
+ * table row {x0 | x1 << 16, 0, wx}; out pixel j (out_pitch bytes apart)
+ * = per channel a + (((b - a) * wx) >> 8), a from x0, b from x1, which is
+ * (a (256 - wx) + b wx) >> 8. ow <= KMAX/2. Left running; 0 declined. */
+int dav2_accel_hlerp_ok(void);
+/* The VADD job (CTRL.vadd, CAPS bit 20): out[i] = sat14(round(a[i] ma /
+ * 2^sa) + round(b[i] mb / 2^sb)) for n int16 (n a multiple of 4, at most
+ * KMAX), the requantisation's add; *amax is raised to the largest |out|
+ * (when the job is collected). Left running; 0 when declined. */
+int dav2_accel_vadd_ok(void);
+int dav2_accel_vadd_async(const int16_t *a, const int16_t *b, int16_t *out, int n,
+                          int32_t ma, int sa, int32_t mb, int sb, int32_t *amax);
+int dav2_accel_hlerp_async(const int16_t *src, uint32_t src_pitch, int w, int C,
+                           const int32_t *tab, int ow, int16_t *out, uint32_t out_pitch);
 int dav2_accel_exp_async(const int32_t *acc, uint32_t cr_base, int N, int M,
                          const int32_t *params, int16_t *out, int out_stride,
                          const int16_t *lut, int lut_load, int32_t *msums);
