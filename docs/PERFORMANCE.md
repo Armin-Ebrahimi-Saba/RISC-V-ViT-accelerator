@@ -1,4 +1,4 @@
-# Performance — how one frame went from 93.6 s to 1.45 s (measured)
+# Performance — how one frame went from 93.6 s to 1.42 s (measured)
 
 This is the record of the speed-up work: what was measured, what each change
 did, and what is left. Every step kept the FPGA output **bit-exact with the
@@ -1555,6 +1555,36 @@ cache (`dirty_mem`), outside the student files.
 The block now waits mostly for the LayerNorm statistics and the token
 embedding (6.7 Mcycles of idle before LayerNorm A in the model), the first
 chunk of each requantisation and the start of each GEMM.
+
+### Round thirty-four — the token embedding on the block, fewer divisions (software; measured)
+
+The token embedding (once per frame) made each token in Q24 as int64,
+stored it, and requantised it on the CPU in a second pass (2.8 Mcycles).
+It now keeps the tokens as int32, channel-major, and reads the patches
+two per word. The range checks collect into one flag, so the loop has no
+extra branch. The second pass is one requantisation job (multiplier om,
+shift osh, bias 0 for every channel): its arithmetic is the CPU's. The
+job also writes each token's extremes and sums, so the first LayerNorm
+no longer computes them. A token of 2^30 or more, or a declined job,
+uses the old code or the CPU loop.
+
+The LayerNorm statistics divided three times per token. `mean_q16` now
+divides by a multiply with a kept reciprocal and at most three
+corrections. `xf_rsqrt`'s division by 6 is a multiply with 0xAAAAAAAB
+and a shift by 34, which is exact for every 32-bit value.
+
+Checks: same output, bit for bit (11 images; emulator with
+`DAV2_EMU_SLOW` = 0 and 5; the CPU-only build on 3 images). Board: all 21
+self-tests ok, output bit-exact with `dav2_host_emu`.
+
+| | demo | road |
+|---|---|---|
+| Round thirty-three | 72.4 Mcycles, 1.448 s | 70.9 Mcycles, 1.417 s |
+| **Round thirty-four** | **70.9 Mcycles, 1.417 s** | **69.3 Mcycles, 1.386 s** |
+
+Model: token embedding 2.77 → 1.53 Mcycles, LN statistics 2.9 → 2.4;
+frame 66.0 → 64.2 Mcycles. The LN statistics (about 1200 cycles per
+token of fixed-point arithmetic) remain on the critical path.
 
 ## 7. What is left, in order of expected gain
 

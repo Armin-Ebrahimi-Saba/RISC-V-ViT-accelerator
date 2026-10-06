@@ -1314,6 +1314,8 @@ void dav2_infer(const dav2_cfg_t *cfg, int16_t *depth_q, dav2_xf_t *depth_scale)
          * embedding, both Q24 integers in the blob, then requantise once */
         const int32_t *cls = (const int32_t *)dav2_find("cls_token", 0);
         const int32_t *pos = (const int32_t *)dav2_find("pos_embed", 0);
+        x.rst = x_rst;     /* ask for the tokens' extremes and sums (LayerNorm) */
+        x.rsum = x_rsum;
         dav2_embed_tokens(&patches, cls, pos, &x);
     }
 

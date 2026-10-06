@@ -126,7 +126,9 @@ extern int dav2_arena_failed;
 
 dav2_tensor_t dav2_tensor_new(int n, int c);
 /* The token matrix: row 0 = cls + pos[0], row p+1 = patch[p] + pos[p+1],
- * with cls and pos in Q24 (DAV2_POS_Q). out must hold (n_patch + 1) x c. */
+ * with cls and pos in Q24 (DAV2_POS_Q). out must hold (n_patch + 1) x c.
+ * out->rst and out->rsum, if set, ask for each token's extremes and sums
+ * (as for dav2_qgemm_ex); they stay set only when they were written. */
 void dav2_embed_tokens(const dav2_tensor_t *patches, const int32_t *cls_q24,
                        const int32_t *pos_q24, dav2_tensor_t *out);
 

@@ -164,7 +164,9 @@ static inline dav2_xf_t xf_rsqrt(dav2_xf_t a)
     int32_t E = 30 - a.sh;
     if (E & 1) { X <<= 1; E -= 1; }         /* X/2^30 in [1,4), E even */
     const uint32_t one = 1u << 30;
-    uint32_t y = one - (X - one) / 6u;
+    /* (X - one) / 6 as a multiply: floor(n / 6) = (n 0xAAAAAAAB) >> 34
+     * for every 32-bit n (the core's divide takes up to 35 cycles) */
+    uint32_t y = one - (uint32_t)(((uint64_t)(X - one) * 0xAAAAAAABu) >> 34);
     for (int i = 0; i < 5; i++) {
         uint32_t y2  = (uint32_t)(((uint64_t)y * y) >> 30);
         uint32_t xy2 = (uint32_t)(((uint64_t)X * y2) >> 30);

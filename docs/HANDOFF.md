@@ -39,8 +39,8 @@ and beta are folded into proj0..3. The engine rejects other versions.
 kept as `dav2_weights_f32.bin`); it needs the checkpoint for the fold (the
 Hugging Face cache, or `--ckpt`). `export_dav2.py` calls it itself.
 
-**Rounds eight to thirty-three are measured on the board.** The frame
-takes 1.42 to 1.45 s (70.9 to 72.4 Mcycles at 50 MHz). The output is
+**Rounds eight to thirty-four are measured on the board.** The frame
+takes 1.39 to 1.42 s (69.3 to 70.9 Mcycles at 50 MHz). The output is
 bit-exact with `dav2_host_emu` on the demo photograph and the road scene.
 Since round twenty, `dav2_host` differs slightly, because it keeps the CPU
 softmax (see `PERFORMANCE.md`). The correlation with the PyTorch reference
@@ -67,8 +67,8 @@ thirty-two change the hardware: program the new bitstream first.
 
 | Measurement | Value |
 |---|---|
-| Frame time | 1.42 to 1.45 s (70.9 to 72.4 M cycles at 50 MHz); was 93.6 s |
-| Frames per second | 0.69 to 0.71 |
+| Frame time | 1.39 to 1.42 s (69.3 to 70.9 M cycles at 50 MHz); was 93.6 s |
+| Frames per second | 0.71 to 0.72 |
 | Weight load (once per session, JTAG) | 66 to 90 s at 0.28 to 0.37 MB/s |
 | Image in / result out | 0.3 s / 0.36 s over the JTAG system bus |
 | Accelerator | 128 rows per tile, 8 reads in flight, 1.5 cycles/beat, 0 retries per frame |

@@ -281,10 +281,158 @@ static inline int64_t mul_xf_round(int32_t v, dav2_xf_t s, int k)
     return p < 0 ? -a : a;
 }
 
+/* dav2_embed_tokens in the usual case, |token| < 2^30 in Q24 (the shift r
+ * below is 0): the tokens as int32, channel-major (v[c][n]), and the
+ * patches two per word. The second pass, out[n][c] = sat(round(v[c][n] *
+ * om / 2^osh)), is the requantisation job's arithmetic with mult om,
+ * shift osh and bias 0 for every channel, so the block does it from this
+ * layout and also gives each token's extremes and sums (rst, rsum), which
+ * the first LayerNorm would otherwise compute. On a decline the CPU runs
+ * the same arithmetic. The result is the general code's. Returns 0,
+ * having written nothing to out, when a token is too large or the layout
+ * does not allow words. */
+static inline int32_t embed_mag(int32_t pv, uint32_t pm, uint32_t rnd, int psh)
+{
+    const uint32_t u = pv < 0 ? (uint32_t)-pv : (uint32_t)pv;
+    const uint32_t lo = u * pm;
+    uint32_t hi = (uint32_t)(((uint64_t)u * pm) >> 32);         /* mulhu */
+    const uint32_t lo2 = lo + rnd;
+    hi += lo2 < lo;
+    const uint32_t mag = (hi << (32 - psh)) | ((lo2 >> (psh - 1)) >> 1);
+    return pv < 0 ? -(int32_t)mag : (int32_t)mag;
+}
+
+/* |v| < 2^30 for v = s + p, with s and p below 2^30 in magnitude (so the
+ * 32-bit sum is exact): as a bit pattern, bit 31 of the result is set
+ * when one of the three is out of range. The sums wrap instead of
+ * overflowing; a wrapped sum is then out of range itself or s or p is. */
+static inline uint32_t embed_bad(int32_t s, int32_t p, int32_t v)
+{
+    return ((uint32_t)s + (1u << 30)) | ((uint32_t)p + (1u << 30))
+         | ((uint32_t)v + ((1u << 30) - 1u));
+}
+
+static int embed_tokens_words(const dav2_tensor_t *patches, const int32_t *cls,
+                              const int32_t *pos, dav2_tensor_t *out,
+                              uint32_t *rst_want, uint32_t *rsum_want)
+{
+    const int C = patches->c, N = patches->n + 1;
+    const int psh = patches->scale.sh - DAV2_POS_Q;
+    if (psh < 16 || psh > 32 || (C & 1)
+        || ((((uintptr_t)patches->v) | ((uintptr_t)out->v)) & 3u))
+        return 0;
+    const size_t mark = dav2_arena_mark();
+    int32_t *v = (int32_t *)dav2_arena_alloc((size_t)N * C * sizeof(int32_t));
+    if (!v) { dav2_arena_release(mark); return 0; }
+    const uint32_t pm = (uint32_t)patches->scale.m;
+    const uint32_t rnd = 1u << (psh - 1);
+    /* bit 31 of bad: a value out of range; bits 0..29 of amax: the largest
+     * magnitude (valid when bad's bit 31 is clear) */
+    uint32_t bad = 0, amax = 0;
+    for (int i = 0; i < C; i++) {
+        const int32_t x = (int32_t)((uint32_t)cls[i] + (uint32_t)pos[i]);
+        bad |= embed_bad(cls[i], pos[i], x);
+        const uint32_t a = x < 0 ? (uint32_t)-x : (uint32_t)x;
+        if (a > amax) amax = a;
+        v[(size_t)i * N] = x;
+    }
+    const uint32_t *pw = (const uint32_t *)patches->v;
+    for (int t = 1; t < N; t++) {
+        const uint32_t *pr = pw + (size_t)(t - 1) * (C >> 1);
+        const int32_t *ps = pos + (size_t)t * C;
+        for (int c = 0; c < C; c += 2) {
+            const uint32_t w = pr[c >> 1];
+            int32_t *vc = v + (size_t)c * N + t;
+            const int32_t s0 = embed_mag(lo16(w), pm, rnd, psh);
+            const int32_t p0 = ps[c];
+            const int32_t x0 = (int32_t)((uint32_t)s0 + (uint32_t)p0);
+            bad |= embed_bad(s0, p0, x0);
+            const uint32_t a0 = x0 < 0 ? (uint32_t)-x0 : (uint32_t)x0;
+            if (a0 > amax) amax = a0;
+            vc[0] = x0;
+            const int32_t s1 = embed_mag(hi16(w), pm, rnd, psh);
+            const int32_t p1 = ps[c + 1];
+            const int32_t x1 = (int32_t)((uint32_t)s1 + (uint32_t)p1);
+            bad |= embed_bad(s1, p1, x1);
+            const uint32_t a1 = x1 < 0 ? (uint32_t)-x1 : (uint32_t)x1;
+            if (a1 > amax) amax = a1;
+            vc[N] = x1;
+        }
+    }
+    if ((bad >> 31) || amax >= (1u << 30)) {
+        dav2_arena_release(mark);
+        return 0;
+    }
+
+    /* the general code's scale for r = 0 */
+    dav2_xf_t out_scale = amax ? xf_div(xf_norm(amax, DAV2_POS_Q),
+                                        xf_from_int(DAV2_ACT_QMAX)) : XF_ONE;
+    int32_t om; int osh;
+    xf_to_mult(xf_div(xf_norm(1, DAV2_POS_Q), out_scale), &om, &osh);
+    int32_t omax = -1;
+    int32_t *par = (int32_t *)dav2_arena_alloc((size_t)C * 3 * sizeof(int32_t));
+    const int sums = rst_want && rsum_want && dav2_accel_ostats_ok() && dav2_accel_osums_ok();
+    uint32_t *st = sums ? (uint32_t *)dav2_arena_alloc((size_t)N * 4 * sizeof(uint32_t)) : 0;
+    if (par && C <= 1024) {
+        for (int c = 0; c < C; c++) {
+            par[3 * c] = om;
+            par[3 * c + 1] = osh;
+            par[3 * c + 2] = 0;
+        }
+        dav2_rq_epi_t epi;
+        memset(&epi, 0, sizeof epi);
+        epi.ostats = st;
+        epi.osums = st != 0;
+        int32_t am = 0;
+        if (dav2_accel_requant_rows_async(v, N, C, 0, C, par, out->v, &am, st ? &epi : 0)
+            && dav2_accel_finish())
+            omax = am;
+    }
+    if (omax < 0) {
+        st = 0;
+        omax = 0;
+        for (int n = 0; n < N; n++) {
+            uint32_t *ow = (uint32_t *)(out->v + (size_t)n * C);
+            for (int c = 0; c < C; c += 2) {
+                int32_t q0 = sat_act(apply_multiplier(v[(size_t)c * N + n], om, osh));
+                int32_t q1 = sat_act(apply_multiplier(v[(size_t)(c + 1) * N + n], om, osh));
+                ow[c >> 1] = pack16(q0, q1);
+                if (q0 < 0) q0 = -q0;
+                if (q1 < 0) q1 = -q1;
+                if (q0 > omax) omax = q0;
+                if (q1 > omax) omax = q1;
+            }
+        }
+    }
+    if (st) {
+        for (int n = 0; n < N; n++) {
+            rst_want[n] = st[4 * n];
+            rsum_want[3 * n]     = st[4 * n + 1];
+            rsum_want[3 * n + 1] = st[4 * n + 2];
+            rsum_want[3 * n + 2] = st[4 * n + 3];
+        }
+        out->rst = rst_want;
+        out->rsum = rsum_want;
+    }
+    out->n = N;
+    out->c = C;
+    out->scale = out_scale;
+    out->amax_q = omax;
+    dav2_arena_release(mark);
+    return 1;
+}
+
 void dav2_embed_tokens(const dav2_tensor_t *patches, const int32_t *cls,
                        const int32_t *pos, dav2_tensor_t *out)
 {
     const int C = patches->c, NP = patches->n, N = NP + 1;
+    /* out->rst, out->rsum: where the caller wants the tokens' extremes and
+     * sums (as for dav2_qgemm_ex); set again only when they are written */
+    uint32_t *rst_want = out->rst, *rsum_want = out->rsum;
+    out->rst = 0;
+    out->rsum = 0;
+    if (embed_tokens_words(patches, cls, pos, out, rst_want, rsum_want))
+        return;
     const size_t mark = dav2_arena_mark();
 
     /* Every token value in Q24 (DAV2_POS_Q), as int64: row 0 is
@@ -455,15 +603,30 @@ static void add_params(int32_t amax_a, dav2_xf_t sa, int32_t amax_b, dav2_xf_t s
     xf_to_mult(xf_mul(sb, inv), mb, shb);
 }
 
+/* n / c for c >= 1, by a multiply with inv = (2^32 - 1) / c and at most
+ * three corrections: the estimate is below the quotient by less than 3.
+ * The core's divide takes up to 35 cycles; this needs about 10. */
+static inline uint32_t udiv_inv(uint32_t n, uint32_t c, uint32_t inv)
+{
+    uint32_t q = (uint32_t)(((uint64_t)n * inv) >> 32);
+    uint32_t r = n - q * c;
+    while (r >= c) { q++; r -= c; }
+    return q;
+}
+
 /* round(sum * 2^16 / C), halves away from zero, for 1 <= C <= 65535 and
  * |sum| < 2^31: a row mean in Q16 with two 32-bit divisions instead of a
  * 64-bit one. With |sum| = q C + r: (|sum| 2^16 + C/2) / C
- * = q 2^16 + (r 2^16 + C/2) / C, and r 2^16 + C/2 < 2^32. */
+ * = q 2^16 + (r 2^16 + C/2) / C, and r 2^16 + C/2 < 2^32. The callers
+ * use one C for many rows, so the reciprocal for udiv_inv is kept. */
 static inline int32_t mean_q16(int32_t sum, int C)
 {
+    static uint32_t c_last, c_inv;
+    const uint32_t c = (uint32_t)C;
+    if (c != c_last) { c_last = c; c_inv = 0xffffffffu / c; }
     const uint32_t u = sum < 0 ? (uint32_t)0 - (uint32_t)sum : (uint32_t)sum;
-    const uint32_t c = (uint32_t)C, q = u / c, r = u - q * c;
-    const uint32_t m = (q << 16) + ((r << 16) + c / 2u) / c;
+    const uint32_t q = udiv_inv(u, c, c_inv), r = u - q * c;
+    const uint32_t m = (q << 16) + udiv_inv((r << 16) + c / 2u, c, c_inv);
     return sum < 0 ? -(int32_t)m : (int32_t)m;
 }
 
