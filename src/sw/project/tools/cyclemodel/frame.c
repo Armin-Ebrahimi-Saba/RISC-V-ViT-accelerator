@@ -109,6 +109,20 @@ static int onchip_last;                 /* the last GEMM kept its result on chip
 #ifndef REUSE_C
 #define REUSE_C 1                       /* gather tap reuse, CTRL.greuse (round 17) */
 #endif
+#ifndef DRAIN_OVL
+#define DRAIN_OVL 1                     /* the drain beside the next row's MAC (round 35) */
+#endif
+/* M weight rows of row cycles each, and the drain of each row's nt sums
+ * (one word per cycle into the result RAM, or one bus word each). Before
+ * round 35 the drain followed each row; now it runs beside the next row,
+ * so a row costs the longer of the two, plus the last row's drain. */
+static uint64_t drain_rows(int M, uint64_t row, int onchip, int nt)
+{
+    const uint64_t d = onchip ? (uint64_t)nt + 2 : (uint64_t)(nt + 2) * BEAT / 10;
+    if (!DRAIN_OVL)
+        return (uint64_t)M * (row + d);
+    return (uint64_t)M * ((row > d ? row : d) + 1) + d;
+}
 /* A GEMM job's time. rk > 1: a gather with tap reuse over an output row of
  * ow pixels: a tile row whose left neighbour is the previous tile row
  * copies (rk-1)/rk of its K/2 words at one per cycle and reads the rest,
@@ -134,7 +148,7 @@ static uint64_t gemm_core(int N, int K, int M, int w16, int onchip, int rk, int 
         if (rk > 1)
             fresh = 1u + (uint64_t)((n0 + nt - 1) / ow - n0 / ow);
         c += fresh * full + ((uint64_t)nt - fresh) * reused;
-        c += (uint64_t)M * (row + (onchip ? (uint64_t)nt / 4 + 2 : (uint64_t)(nt + 2) * BEAT / 10));
+        c += drain_rows(M, row, onchip, nt);
     }
     return c;
 }
@@ -153,7 +167,7 @@ static uint64_t gemm_tile(int n0, int nt, int K, int M, int onchip, int rk, int 
     if (rk > 1)
         fresh = 1u + (uint64_t)((n0 + nt - 1) / ow - n0 / ow);
     return fresh * full + ((uint64_t)nt - fresh) * reused
-         + (uint64_t)M * (row + (onchip ? (uint64_t)nt / 4 + 2 : (uint64_t)(nt + 2) * BEAT / 10));
+         + drain_rows(M, row, onchip, nt);
 }
 /* A convolution tile by tile, as the driver runs it: the producer of the
  * image (an upsampling, an add) makes the rows a tile reads first. */

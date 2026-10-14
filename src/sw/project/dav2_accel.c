@@ -215,8 +215,23 @@ static unsigned accel_kmax;
 static unsigned long accel_cycles;
 static unsigned long accel_jobs;
 static unsigned long accel_beats;     /* words read + written by the block  */
+/* The same beats split by what they carry. The block's time tracks its bus
+ * traffic, so knowing which of the four a frame's words belong to says where
+ * a fetch-once or keep-on-chip change would actually pay. */
+static unsigned long accel_bw;        /* streamed weights                   */
+static unsigned long accel_ba;        /* A tiles / accumulators read in      */
+static unsigned long accel_bc;        /* results written out                 */
+static unsigned long accel_bp;        /* parameter tables and lookup tables  */
 static unsigned long accel_retries;
 static unsigned long accel_overlapped;  /* jobs left running while the CPU worked */   /* lost responses re-issued (dbg4 hi) */
+
+static int accel_cpu_only;   /* dav2_accel_force_cpu: act as if no block */
+
+void dav2_accel_force_cpu(int on)
+{
+    accel_cpu_only = on != 0;
+    accel_probed = 0;           /* the next dav2_accel_init() probes again */
+}
 
 int dav2_accel_init(void)
 {
@@ -224,7 +239,8 @@ int dav2_accel_init(void)
         return accel_ok;
     accel_probed = 1;
 
-    uint32_t caps = REG32(GEMM_CAPS);
+    /* CPU only: no capability, so every check below fails */
+    uint32_t caps = accel_cpu_only ? 0u : REG32(GEMM_CAPS);
     accel_nrows = caps & 0xffu;
     accel_kmax  = (caps >> 8) & 0xfffu;           /* bits 23..20: LayerNorm, range, softmax, HLERP */
     accel_hlerp_ok = (int)((caps >> 20) & 1u);
@@ -267,8 +283,14 @@ void dav2_accel_report(void)
                accel_cycles / (accel_beats ? accel_beats : 1),
                (accel_cycles * 10u / (accel_beats ? accel_beats : 1)) % 10u,
                accel_retries);
+    if (accel_beats)
+        printf("  beats: %lu k weights, %lu k A/acc in, %lu k results out, %lu k params,"
+               " %lu k unattributed\n",
+               accel_bw / 1000u, accel_ba / 1000u, accel_bc / 1000u, accel_bp / 1000u,
+               (accel_beats - accel_bw - accel_ba - accel_bc - accel_bp) / 1000u);
     accel_jobs = 0; accel_cycles = 0; accel_beats = 0; accel_retries = 0;
     accel_overlapped = 0;
+    accel_bw = 0; accel_ba = 0; accel_bc = 0; accel_bp = 0;
 }
 
 /* ------------------------------------------------------------ async jobs
@@ -383,6 +405,9 @@ static int accel_run(const int16_t *av, uint32_t a_stride,
             accel_prefill_stats(stats + (size_t)tile * M * 2, M);
         REG32(GEMM_CTRL)   = CTRL_START | accel_gemm_ctrl | accel_rng_ctrl();
         tile++;
+        accel_bw += (unsigned long)M * (K / ((accel_gemm_ctrl & CTRL_W16) ? 2 : 4));
+        accel_ba += (unsigned long)nt * (K / 2);
+        accel_bc += (unsigned long)nt * M;
         if (accel_maybe_defer(n0 + nt >= N,
                               (unsigned long)M * (K / ((accel_gemm_ctrl & CTRL_W16) ? 2 : 4))
                               + (unsigned long)nt * (K / 2) + (unsigned long)nt * M, 0))
@@ -603,6 +628,10 @@ static int accel_requant_rows(const void *acc, int N, int M, int m0, int mc,
                             + (unsigned long)mc * nc * esz / 4u
                             + (unsigned long)mc * nc / 2u
                             + (lut_load ? ((epi && epi->lut_int) ? 256u : 8192u) : 0u);
+        accel_bp += (dpar ? 0ul : (unsigned long)(nparam ? nc : mc) * 3u)
+                  + (lut_load ? ((epi && epi->lut_int) ? 256u : 8192u) : 0u);
+        accel_ba += (unsigned long)mc * nc * esz / 4u;
+        accel_bc += (unsigned long)mc * nc / 2u;
         REG32(GEMM_A_ADDR) = onchip ? accel_cr_base + (uint32_t)((size_t)m0 * N + n0)
                                     : (uint32_t)(uintptr_t)((const uint8_t *)acc
                                                             + (size_t)m0 * ipitch
@@ -801,6 +830,9 @@ int dav2_accel_conv(const int16_t *img, int h, int w, int C, int k, int stride,
                 unsigned long beats = (unsigned long)M * (pc * C / 4)
                                     + (unsigned long)nt * (pc * C / 2)
                                     + (onchip ? 0ul : (unsigned long)nt * M);
+                accel_bw += (unsigned long)M * (pc * C / 4);
+                accel_ba += (unsigned long)nt * (pc * C / 2);
+                accel_bc += (onchip ? 0ul : (unsigned long)nt * M);
                 /* only a single-chunk conv may leave its last job running:
                  * a split one adds partial sums right after each chunk */
                 if (accel_maybe_defer(single && n0 + nt >= N, beats, 0))
@@ -910,6 +942,7 @@ int dav2_accel_lerp_async(const int16_t *t, uint32_t row_stride, int16_t *out, i
     REG32(GEMM_ADD_MX)   = (uint32_t)w;
     REG32(GEMM_CTRL)     = CTRL_START | CTRL_LERP;
     accel_defer = 1;
+    accel_ba += (unsigned long)n; accel_bc += (unsigned long)n / 2u;
     const int r = accel_maybe_defer(1, (unsigned long)n + (unsigned long)n / 2u, 0) ? 2 : 1;
     accel_defer = 0;
     if (r == 1 && !accel_wait_simple("lerp"))
@@ -1031,6 +1064,8 @@ int dav2_accel_ln_a(const int16_t *x, uint32_t x_pitch, int N, int C, const int3
         return 0;
     accel_cycles += REG32(GEMM_CYCLES);
     accel_jobs++;
+    accel_bp += 3ul * (unsigned long)N + 2ul * (unsigned long)C;
+    accel_ba += (unsigned long)N * (unsigned long)C / 2u;
     accel_beats += 3ul * (unsigned long)N + 2ul * (unsigned long)C
                  + (unsigned long)N * (unsigned long)C / 2u;
     *ymax = ((uint64_t)REG32(GEMM_LN_YHI) << 32) | REG32(GEMM_LN_YLO);
@@ -1058,6 +1093,7 @@ int dav2_accel_ln_b(int N, int C, int16_t *out, uint32_t out_pitch, int32_t fm, 
         return 0;
     accel_cycles += REG32(GEMM_CYCLES);
     accel_jobs++;
+    accel_bc += (unsigned long)N * (unsigned long)C / 2u;
     accel_beats += (unsigned long)N * (unsigned long)C / 2u;
     *amax = (int32_t)REG32(GEMM_RQ_AMAX);
     return 1;
@@ -1156,6 +1192,7 @@ int dav2_accel_vadd_async(const int16_t *a, const int16_t *b, int16_t *out, int 
     REG32(GEMM_ADD_SH)   = ((uint32_t)sb << 8) | (uint32_t)sa;
     REG32(GEMM_CTRL)     = CTRL_START | CTRL_LERP | CTRL_VADD;
     accel_defer = 1;
+    accel_ba += (unsigned long)n; accel_bc += (unsigned long)n / 2u;
     const int r = accel_maybe_defer(1, (unsigned long)n + (unsigned long)n / 2u, amax) ? 2 : 1;
     accel_defer = 0;
     if (r == 1) {
@@ -1188,6 +1225,9 @@ int dav2_accel_hlerp_async(const int16_t *src, uint32_t src_pitch, int w, int C,
     REG32(GEMM_S_ADDR)   = 0u;
     REG32(GEMM_CTRL)     = CTRL_START | CTRL_REQUANT | CTRL_HLERP;
     accel_defer = 1;
+    accel_bp += 3ul * (unsigned long)ow;
+    accel_ba += (unsigned long)w * C / 2u;
+    accel_bc += (unsigned long)ow * C / 2u;
     const int r = accel_maybe_defer(1, 3ul * (unsigned long)ow + (unsigned long)w * C / 2u
                                        + (unsigned long)ow * C / 2u, 0) ? 2 : 1;
     accel_defer = 0;
@@ -2592,6 +2632,7 @@ int dav2_accel_check(void)
 #else /* !DAV2_ACCEL */
 
 int  dav2_accel_init(void)    { return 0; }
+void dav2_accel_force_cpu(int on) { (void)on; }
 int  dav2_accel_present(void) { return 0; }
 void dav2_accel_report(void)  { }
 int  dav2_accel_check(void)   { return 0; }

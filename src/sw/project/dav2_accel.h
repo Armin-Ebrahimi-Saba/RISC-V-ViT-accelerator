@@ -18,6 +18,12 @@
  * Returns non-zero when a usable accelerator was found. */
 int dav2_accel_init(void);
 
+/* on != 0: run everything on the CPU. The next dav2_accel_init() reports no
+ * accelerator, so every operator takes its CPU path (the arithmetic of
+ * dav2_host, the plain host build). on == 0: probe the block again. Call
+ * only between frames, with no job pending. */
+void dav2_accel_force_cpu(int on);
+
 /* Non-zero once dav2_accel_init() has found a usable accelerator and no bus
  * error has disabled it since. */
 int dav2_accel_present(void);

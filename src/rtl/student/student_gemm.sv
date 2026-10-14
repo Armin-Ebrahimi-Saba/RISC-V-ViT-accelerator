@@ -666,9 +666,13 @@ module student_gemm #(
   // wlast: wsel_q is on the buffer's last (4th) byte
   // klast: this is the last k of the current W row
 
-  assign adv   = (state_q == ST_MAC) & wbuf_val_q;
+  // A weight row may end (its last k issued) only once the previous
+  // row's drain is over: the shadow bank dr_q holds one row.
+  logic at_klast, rowp_q;   // rowp_q: a row has ended, its drain is not over
+  assign at_klast = (kcnt_q == (k_len_q - KCW'(2)));
+  assign adv   = (state_q == ST_MAC) & wbuf_val_q & ~(at_klast & rowp_q);
   assign wlast = (w16_q | (wsel_q == 2'd1));
-  assign klast = adv & (kcnt_q == (k_len_q - KCW'(2)));
+  assign klast = adv & at_klast;
 
   // A-tile read address: the requant output stage reads row rq_m_q (one
   // word = one output row m); the MAC phase reads word k/2 of every row.
@@ -700,7 +704,7 @@ module student_gemm #(
     end else if (state_q == ST_MAC) begin
       // Refill an empty buffer, or replace the buffer as its last byte is
       // consumed, so that a beat is never wasted waiting a cycle.
-      rd_pop = rd_valid & (~wbuf_val_q | wlast);
+      rd_pop = rd_valid & (~wbuf_val_q | (wlast & adv));
     end
   end
 
@@ -728,6 +732,7 @@ module student_gemm #(
   //   s5  DSP output registers (PREG): the two products
   //   then the accumulator adds both products (in logic)
   logic              v_s1, v_s2, v_s3, v_s4;   // valid bit per stage (adv delayed by 1..4 cycles)
+  logic              l_s1, l_s2, l_s3, l_s4, l_s5;   // the row's last k, beside v_s1 .. v_s5
   // v_s5 enables all NROWS*32 accumulator bits. max_fanout makes synthesis
   // copy the register, so no single net spans the whole lane array.
   (* max_fanout = 64 *) logic v_s5;
@@ -743,6 +748,13 @@ module student_gemm #(
   (* use_dsp = "yes" *) logic signed [31:0] m0_s4 [NROWS], m1_s4 [NROWS];
   (* use_dsp = "yes" *) logic signed [31:0] p0_s5 [NROWS], p1_s5 [NROWS];
   (* use_dsp = "no" *) logic signed [31:0] acc_q [NROWS]; // the running sum for each of the NROWS rows (this is C, in progress)
+  // The shadow bank: a finished row's sums, written out by the drain
+  // engine while the MAC runs the next row.
+  (* use_dsp = "no" *) logic signed [31:0] dr_q [NROWS];
+  logic              dr_go;      // a row's sums enter dr_q this cycle
+  logic              dr_act_q;   // the drain engine is writing dr_q
+  logic [15:0]       dm_q;       // the weight row in dr_q
+  assign dr_go = v_s5 & l_s5;
   logic              acc_clr;        // synchronously clear all NROWS accumulators this cycle
 
   // Only the valid bits are reset. The data registers (weight byte, A
@@ -760,12 +772,14 @@ module student_gemm #(
       v_s3 <= 1'b0;
       v_s4 <= 1'b0;
       v_s5 <= 1'b0;
+      l_s1 <= 1'b0; l_s2 <= 1'b0; l_s3 <= 1'b0; l_s4 <= 1'b0; l_s5 <= 1'b0;
     end else begin
       v_s1 <= adv;
       v_s2 <= v_s1;
       v_s3 <= v_s2;
       v_s4 <= v_s3;
       v_s5 <= v_s4;
+      l_s1 <= klast; l_s2 <= l_s1; l_s3 <= l_s2; l_s4 <= l_s3; l_s5 <= l_s4;
     end
   end
   // Carries the two weights alongside v_s1 .. v_s3.
@@ -791,7 +805,10 @@ module student_gemm #(
       p0_s5[r] <= m0_s4[r];
       p1_s5[r] <= m1_s4[r];
       if (acc_clr)   acc_q[r] <= '0;
-      else if (v_s5) acc_q[r] <= acc_q[r] + p0_s5[r] + p1_s5[r];
+      else if (v_s5) acc_q[r] <= l_s5 ? '0 : acc_q[r] + p0_s5[r] + p1_s5[r];
+      // a row's last products: its sum goes to the shadow bank, and
+      // the accumulator starts the next row from zero
+      if (dr_go)     dr_q[r]  <= acc_q[r] + p0_s5[r] + p1_s5[r];
     end
   end
 
@@ -811,10 +828,10 @@ module student_gemm #(
 
   assign n_wr     = {1'b0, n_rows_q} + (stats_en_q ? 2 : 0);
   assign t_is_acc = t_q < {1'b0, n_rows_q};
-  assign drain_wr_req  = (state_q == ST_DRAIN) & (t_q != n_wr) & ~(onchip_q & t_is_acc);
+  assign drain_wr_req  = dr_act_q & (t_q != n_wr) & ~(onchip_q & t_is_acc);
   assign drain_wr_addr = t_is_acc ? c_ptr_q + 32'(t_q) * 32'd4
                                   : s_ptr_q + (t_q[0] ^ n_rows_q[0] ? 32'd4 : 32'd0);
-  assign drain_wr_data = t_is_acc            ? acc_q[t_q[RW-1:0]]
+  assign drain_wr_data = t_is_acc            ? dr_q[t_q[RW-1:0]]
                        : (t_q == {1'b0, n_rows_q}) ? acc_max_q : acc_min_q;
 
   // ------------------------------------------------------------ state machine
@@ -838,14 +855,12 @@ module student_gemm #(
       RQ_LOAD_L:   if (lut_ld_done)      state_d = dpar_q ? RQ_DPAR : RQ_LOAD_P;
       ST_LOAD_A:   if (a_load_done)              state_d = lerp_q ? (vadd_q ? VA_OUT : ST_LERP) : ln_q ? LN_P1 : hlerp_q ? HL_OUT : ST_MAC;       // tile fully loaded
       ST_LERP:     if (lp_done)                  state_d = ST_FINISH;   // LERP: last word issued
-      ST_MAC:      if (klast)                    state_d = ST_MAC_TAIL; // W row fully streamed
-      ST_MAC_TAIL: if (pipe_idle)                state_d = ST_DRAIN;    // pipeline flushed
-      ST_DRAIN:    if (t_q == n_wr)                                     // row's outputs all issued
-                     state_d = (m_q == (m_len_q - 1'b1)) ? ST_FINISH : ST_MAC; // last W row? else next row
-      ST_FINISH:   if (wr_out_q == '0 && !rng_busy)           state_d = ST_IDLE;     // all writes acked
-      RQ_LOAD_P:   if (rq_p_done)                state_d = ln_q ? LN_LOAD_G : hlerp_q ? ST_LOAD_A : RQ_LOAD_ACC; // param table loaded
-      RQ_LOAD_ACC: if (rq_acc_done)              state_d = add_q ? RQ_LOAD_X : RQ_OUT;
-      RQ_LOAD_X:   if (rq_x_done)                state_d = RQ_OUT;      // residual loaded
+      ST_MAC:      if (klast && m_q == (m_len_q - 1'b1)) state_d = ST_MAC_TAIL;
+      ST_MAC_TAIL: if (pipe_idle && !rowp_q) state_d = ST_FINISH;
+      ST_FINISH:   if (wr_out_q == '0 && !rng_busy)   state_d = ST_IDLE;
+      RQ_LOAD_P:   if (rq_p_done)        state_d = ln_q ? LN_LOAD_G : hlerp_q ? ST_LOAD_A : RQ_LOAD_ACC;
+      RQ_LOAD_ACC: if (rq_acc_done)      state_d = add_q ? RQ_LOAD_X : RQ_OUT;
+      RQ_LOAD_X:   if (rq_x_done)        state_d = RQ_OUT;
       RQ_OUT:      if (rq_out_done && !os_busy) state_d = (ostats_q | msums_q) ? RQ_STATS : ST_FINISH;
       RQ_STATS:    if (os_t_q == os_nw) state_d = ST_FINISH;   // every output word written
       LN_LOAD_G:   if (ln_ld_done)               state_d = LN_LOAD_B;
@@ -864,8 +879,7 @@ module student_gemm #(
 
   // Clear the accumulators at job start and for the next weight row while
   // the drain finishes. (Job start matters: they have no reset.)
-  assign acc_clr = ((state_q == ST_DRAIN) & (t_q == n_wr))
-                 | ((state_q == ST_IDLE) & start_strobe);
+  assign acc_clr = (state_q == ST_IDLE) & start_strobe;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -935,6 +949,9 @@ module student_gemm #(
       kcnt_q      <= '0;
       m_q         <= '0;
       t_q         <= '0;
+      dm_q        <= '0;
+      dr_act_q    <= 1'b0;
+      rowp_q      <= 1'b0;
       c_ptr_q     <= '0;
     end else begin
       state_q <= state_d;
@@ -1110,6 +1127,7 @@ module student_gemm #(
             kcnt_q      <= '0;
             m_q         <= '0;
             t_q         <= '0;
+            dm_q        <= '0;
             wbuf_val_q  <= 1'b0;
             wsel_q      <= '0;
             busy_q      <= 1'b1;
@@ -1164,36 +1182,17 @@ module student_gemm #(
             end else begin
               wsel_q <= wsel_q + 1'b1;
             end
-          end else if (rd_valid) begin
+          end else if (rd_valid && !wbuf_val_q) begin
             wbuf_q     <= rd_data;
             wbuf_val_q <= 1'b1;
             wsel_q     <= '0;
           end
           if (klast) begin
             kcnt_q <= '0;
-            t_q    <= '0;
+            m_q    <= m_q + 1'b1;
           end
         end
 
-        ST_DRAIN: begin
-          // Track max/min as accumulators go out (for the trailing stats
-          // words), and advance to the next W row once this run is done.
-          if (issue_wr | (onchip_q & t_is_acc & (t_q != n_wr))) begin
-            t_q <= t_q + 1'b1;
-            if (t_is_acc) begin
-              if (t_q == '0 || $signed(drain_wr_data) > acc_max_q) acc_max_q <= drain_wr_data;
-              if (t_q == '0 || $signed(drain_wr_data) < acc_min_q) acc_min_q <= drain_wr_data;
-            end
-          end
-          if (t_q == n_wr) begin
-            m_q     <= m_q + 1'b1;
-            c_ptr_q <= c_ptr_q + c_stride_q;
-            s_ptr_q <= s_ptr_q + 32'd8;
-            // Leaving t_q at n_rows_q would index an accumulator whose A-tile
-            // row was never loaded when the tile is partial (n_rows < NROWS).
-            t_q     <= '0;
-          end
-        end
 
         // ---- requantisation job -------------------------------------------
         RQ_STATS: begin
@@ -1384,6 +1383,31 @@ module student_gemm #(
 
         default: ;
       endcase
+
+      // Drain engine, beside ST_MAC and ST_MAC_TAIL: writes the row in
+      // the shadow bank dr_q (to memory or the result RAM), then its
+      // statistics words, tracking max and min as the words go out.
+      if (dr_go) dr_act_q <= 1'b1;
+      if (dr_act_q) begin
+        if (issue_wr | (onchip_q & t_is_acc & (t_q != n_wr))) begin
+          t_q <= t_q + 1'b1;
+          if (t_is_acc) begin
+            if (t_q == '0 || $signed(drain_wr_data) > acc_max_q) acc_max_q <= drain_wr_data;
+            if (t_q == '0 || $signed(drain_wr_data) < acc_min_q) acc_min_q <= drain_wr_data;
+          end
+        end
+        if (t_q == n_wr) begin
+          dr_act_q <= 1'b0;
+          rowp_q   <= 1'b0;
+          dm_q     <= dm_q + 1'b1;
+          c_ptr_q  <= c_ptr_q + c_stride_q;
+          s_ptr_q  <= s_ptr_q + 32'd8;
+          // Leaving t_q at n_rows_q would index a sum whose A-tile row
+          // was never loaded when the tile is partial (n_rows < NROWS).
+          t_q      <= '0;
+        end
+      end
+      if (klast) rowp_q <= 1'b1;
     end
   end
 
@@ -1988,8 +2012,8 @@ module student_gemm #(
   logic           cr_act_q;              // request side: words left to read
   assign acc_valid = onchip_q ? cr_v2_q : rd_valid;
   always_ff @(posedge clk_i) begin
-    if ((state_q == ST_DRAIN) && onchip_q && t_is_acc && (t_q != n_wr))
-      cr_ram[CRA'(c_ptr_q) + CRA'(t_q)] <= acc_q[t_q[RW-1:0]];
+    if (dr_act_q && onchip_q && t_is_acc && (t_q != n_wr))
+      cr_ram[CRA'(c_ptr_q) + CRA'(t_q)] <= dr_q[t_q[RW-1:0]];
     cr_rdata_q <= cr_ram[cr_base_q + CRA'(cr_n_q)];
     cr_rdata2_q <= cr_rdata_q;
   end
@@ -2512,7 +2536,7 @@ module student_gemm #(
   logic [10:0]        rng_raddr;
   logic signed [31:0] rng_S_rd, rng_B_rd;
   logic [AW-1:0]      dp_i_q;
-  assign rng_raddr = (state_q == RQ_DPAR) ? 11'(dp_m0_q + 11'(dp_i_q)) : m_q[10:0];
+  assign rng_raddr = (state_q == RQ_DPAR) ? 11'(dp_m0_q + 11'(dp_i_q)) : dm_q[10:0];
   assign rng_S_rd  = rng_S[rng_raddr];
   assign rng_B_rd  = rng_hasb_q ? rng_B[rng_raddr] : 32'sd0;
 
@@ -2531,7 +2555,7 @@ module student_gemm #(
       rng_v1 <= 1'b0; rng_v2 <= 1'b0; rng_v3 <= 1'b0; rng_v4 <= 1'b0; rng_v5 <= 1'b0;
       rng_vmax_q <= '0; rng_vmin_q <= '0;
     end else begin
-      rng_v1 <= rng_q & (state_q == ST_DRAIN) & (t_q == n_wr);
+      rng_v1 <= rng_q & dr_act_q & (t_q == n_wr);
       rng_v2 <= rng_v1; rng_v3 <= rng_v2; rng_v4 <= rng_v3; rng_v5 <= rng_v4;
       if (state_q == ST_IDLE && start_strobe && start_rng && start_rng_load
           && !start_requant && !start_ln && !start_lerp) begin

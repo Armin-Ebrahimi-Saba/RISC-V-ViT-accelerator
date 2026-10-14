@@ -71,6 +71,16 @@ void dav2_selftest_report(void);
  * Must live in BRAM -- see the comment at its use below. */
 volatile uint32_t dav2_go;
 
+/* Non-zero: run the whole model on the CPU, without the accelerator. Read
+ * before every frame. The host loader sets it (dav2_run_fpga.py
+ * --cpu-only), by symbol, like dav2_go; or build with -DDAV2_CPU_ONLY=1
+ * (build_flags.txt) to make it the default. The boot self-tests still use
+ * the block. */
+#ifndef DAV2_CPU_ONLY
+#define DAV2_CPU_ONLY 0
+#endif
+volatile uint32_t dav2_cpu_only;
+
 /* 64-bit cycle count.
  *
  * mcycle alone is 32 bits and wraps every 85.9 s at 50 MHz -- less than one
@@ -259,6 +269,7 @@ int main(void)
      * returns the new one. BRAM is not behind that cache, so a write here is
      * seen immediately. The host finds this variable by symbol name. */
     dav2_go = 0;
+    dav2_cpu_only = DAV2_CPU_ONLY;
     printf("DAV2_WAITING_FOR_WEIGHTS\n");
     /* Wait for the host to say the weights are complete.
      *
@@ -443,6 +454,9 @@ int main(void)
 
         dav2_set_image(image, *image_scale);
         printf("frame %u: image scale bits %08x\n", frame, (unsigned)*image_scale);
+        dav2_accel_force_cpu(dav2_cpu_only != 0);
+        if (dav2_cpu_only)
+            printf("frame %u: CPU only, the accelerator is not used\n", frame);
 
         dav2_floatprof_reset();     /* count only this frame's float calls */
         uint64_t t0 = cycles64();

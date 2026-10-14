@@ -199,21 +199,26 @@ def wait_for_marker(ocd, marker, timeout=120.0, buf=""):
     raise TimeoutError(f"marker {marker!r} not seen within {timeout}s")
 
 
-def go_address(elf_path):
-    """Address of the handshake flag, looked up by symbol.
+def symbol_address(elf_path, name):
+    """Address of a program variable, looked up by symbol.
 
-    The flag is a BRAM variable rather than a fixed DDR3 address: once the
-    blob has been pushed through system bus access, the CPU no longer observes
-    debugger writes to DDR3, so a DDR3 handshake word is never seen.
+    The host writes only BRAM variables: once the blob has been pushed
+    through system bus access, the CPU no longer observes debugger writes to
+    DDR3, so a DDR3 word written by the host is never seen.
     """
     out = subprocess.run(
         ["riscv-none-elf-nm", str(elf_path)],
         capture_output=True, text=True, check=True).stdout
     for line in out.splitlines():
         parts = line.split()
-        if len(parts) == 3 and parts[2] == "dav2_go":
+        if len(parts) == 3 and parts[2] == name:
             return int(parts[0], 16)
-    raise RuntimeError("symbol dav2_go not found in " + str(elf_path))
+    raise RuntimeError("symbol " + name + " not found in " + str(elf_path))
+
+
+def go_address(elf_path):
+    """Address of the handshake flag dav2_go (BRAM)."""
+    return symbol_address(elf_path, "dav2_go")
 
 
 def ensure_running(ocd):
@@ -490,6 +495,10 @@ def main():
     ap.add_argument("--cfg", default="src/design/openocd/fpga.cfg")
     ap.add_argument("--verify-sampled", action="store_true",
                     help="compare random blob words in DDR3 against the file")
+    ap.add_argument("--cpu-only", action="store_true",
+                    help="run the whole model on the RISC-V core, without the "
+                         "accelerator (the output then matches dav2_host, not "
+                         "dav2_host_emu); expect a much longer frame time")
     ap.add_argument("--timeout", type=float, default=3600.0,
                     help="seconds to wait for inference to finish")
     args = ap.parse_args()
@@ -502,6 +511,11 @@ def main():
         if args.verify_sampled:
             verify_blob_sampled(ocd, args.blob)
         ensure_running(ocd)
+        if args.cpu_only:
+            # read by the program before every frame (main.c, dav2_cpu_only)
+            cpu = symbol_address(Path(args.elf).resolve(), "dav2_cpu_only")
+            ocd.writeword(cpu, 1)
+            print(f"CPU only: dav2_cpu_only at 0x{cpu:08x} set", flush=True)
         go = go_address(Path(args.elf).resolve())
         print(f"handshake flag at 0x{go:08x} (BRAM)", flush=True)
         ocd.writeword(go, GO_MAGIC)
