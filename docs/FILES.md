@@ -32,6 +32,7 @@ The memory layout in DDR3 at run time is:
 | Address | Contents | Written by |
 |---|---|---|
 | `0x8000_0000` | weight blob (`dav2_weights.bin`, 25 MB) | host, over JTAG, once per session |
+| `0x81D0_0000` | graph file (`dav2_graph.bin`), or a zero word | host, over JTAG, once per session |
 | `0x81E0_0000` | input image (int16 HWC and a float32 scale) | host, over JTAG, each frame |
 | `0x81F1_0000` | result (scale as m, sh, then int16 depth) | board, each frame |
 | `0x8200_0000` | activation arena (64 MB) | board, during inference |
@@ -50,7 +51,8 @@ Python environment for this step.
 | 1.2 | `tools/dav2_numpy.py` | NumPy version of the model. It is the blueprint for the C engine. It was used to check the int8 accuracy before the C code was written. | (reference only) |
 | 1.3 | `tools/export_dav2.py` | Folds LayerScale and the attention factor into the weights. Interpolates the positional embedding for the input size. Reshapes convolutions into GEMM matrices. Quantises every weight matrix to int8 per output channel. | `build/dav2/dav2_weights_f32.bin`, `build/dav2/dav2_blob_config.h`, `src/sw/project/dav2_blob_config.h`, `build/dav2/ref_depth.npy`, `build/dav2/ref_rgb.npy` |
 | 1.4 | `tools/dav2_blob_int.py` | Called by `export_dav2.py`. It converts the version 2 blob into the version 4 blob. It folds the final LayerNorm into the four DPT projections and turns every float parameter into an integer. The board has no FPU. | `build/dav2/dav2_weights.bin` |
-| 1.5 | `tools/dav2_blob_int.py --phi-header` | Writes the table of the normal distribution for GELU. Run it only if the table format changes. | `src/sw/project/dav2_gelu_phi.h` |
+| 1.5 | `tools/dav2_graph.py` | Compiles the model into a graph file: the list of operations, the tensors with their memory offsets, and the weight names. It reads the weight dimensions from `dav2_weights.bin` and checks every K. `python3 tools/dav2_graph.py build/dav2/dav2_weights.bin build/dav2/dav2_graph.bin` | `build/dav2/dav2_graph.bin` |
+| 1.6 | `tools/dav2_blob_int.py --phi-header` | Writes the table of the normal distribution for GELU. Run it only if the table format changes. | `src/sw/project/dav2_gelu_phi.h` |
 
 The generated files:
 
@@ -66,9 +68,44 @@ The generated files:
   (9) and the token count (82) as C constants. The C engine is compiled
   with these values. The blob and the program must come from the same
   export.
+- **`dav2_graph.bin`** (generated): the graph file. Its format is in
+  `src/sw/project/dav2_graph.h`. With it, the graph interpreter runs the
+  model instead of the fixed sequence in `dav2_engine.c`. The output is
+  bit-identical.
 - **`ref_depth.npy`, `ref_rgb.npy`** (generated): the PyTorch float result
   and the input picture of the export image. They are the golden
   reference.
+
+### Other models (general front end, TOSA)
+
+A model other than DAv2 needs neither `export_dav2.py` nor the
+hand-written front end. The pipeline is
+
+```
+PyTorch model --torch-mlir--> TOSA (MLIR text) --dav2_graph_tosa.py--> weights.bin + graph.bin
+```
+
+TOSA from another source can be given as a text file in the same way.
+The front end needs the `torch-mlir` package (`pip install torch-mlir`;
+version 20261001 works with torch 2.14 and Python 3.14). It is not in the
+project's `.venv`. A separate environment that also sees the project's
+torch is enough.
+
+| Order | File | Purpose | Output |
+|---|---|---|---|
+| 1.6 | `tools/dav2_graph_tosa.py` | `compile_model(model, size, out_dir)` (PyTorch module in) or `compile_tosa(text, out_dir)` (TOSA text in). Reads TOSA, folds constant operations, raises the decomposed chains (GELU, SiLU, hard-swish, ReLU6, softmax, LayerNorm, mean, attention), folds BatchNorm and per-channel affine operations into the weights, fuses residual adds, ReLU and GELU into the kernels, and tracks each activation's layout with an index map. Stops with the name of any operation it cannot map. | `<out_dir>/model.tosa.mlir`, `<out_dir>/weights.bin`, `<out_dir>/graph.bin` |
+| 1.7 | `tools/dav2_graph_test.py` | Test of 1.6 on four small models with fixed random weights: ResNet, MobileNet (with squeeze-and-excite), ViT and U-Net. For each it runs PyTorch, `dav2_host` and `dav2_host_emu`, and checks that both host builds are bit-identical and that the correlation with PyTorch is above 0.999. | `build/graph_test/<model>/` (`weights.bin`, `graph.bin`, `input.dav2img`, `ref.npy`) |
+
+To run such a model on the board:
+
+```
+python -u src/sw/project/tools/dav2_run_fpga.py --blob build/graph_test/resnet/weights.bin \
+    --graph build/graph_test/resnet/graph.bin --dav2img build/graph_test/resnet/input.dav2img \
+    --out build/graph_test/resnet/fpga.npy
+```
+
+The graph sets the input size and the number of outputs. An output that is
+not a square map is saved as a vector.
 
 ## Step 2. Prepare input images
 
@@ -154,6 +191,8 @@ After steps 4.1 to 4.3, check the warnings in these reports:
 | `src/sw/project/dav2_blob_config.h` | (generated in step 1) model size constants. |
 | `src/sw/project/dav2_blob.c` | Reads the weight blob in DDR3. It checks the header and finds tensors by name. |
 | `src/sw/project/dav2_engine.c` | The forward pass: patch embedding, 12 transformer blocks, and the DPT head. It calls the kernels in `dav2_ops.c`. |
+| `src/sw/project/dav2_graph.c`, `dav2_graph.h` | Graph interpreter. It runs the operations of a graph file with the kernels of `dav2_ops.c` and `dav2_ops_ext.c`. Each kernel of `dav2_ops.c` uses the accelerator if it can and the CPU otherwise. `main.c` uses it when the runner loaded a graph to `0x81D0_0000`. |
+| `src/sw/project/dav2_ops_ext.c` | Kernels for general models, CPU only and integer only: elementwise functions (sigmoid, SiLU, tanh, hard-sigmoid, hard-swish, ReLU6), grouped and depthwise convolution, slices, concatenation, softmax, constant tensors, multi-head attention, and elementwise add, sub and mul with broadcasting. |
 | `src/sw/project/dav2_ops.c` | The kernels: arena allocator, fixed-point helpers, GEMM, LayerNorm, GELU, attention, residual add and resampling. |
 | `src/sw/project/dav2_accel.c`, `dav2_accel.h` | Driver of `student_gemm`. It splits each operation into accelerator jobs. Without the block, or with the CPU-only flag, it falls back to the CPU kernels with the same result. |
 | `src/sw/project/dav2_xf.h` | Real numbers as integer pairs (m, sh), because the core has no FPU. |
@@ -194,7 +233,7 @@ output must also be identical to them.
 | Order | File | Purpose | Output |
 |---|---|---|---|
 | 7.1 | `src/design/openocd/fpga.cfg` | OpenOCD configuration for the JTAG link. | |
-| 7.2 | `tools/dav2_run_fpga.py` | Starts OpenOCD and loads `sw.elf`. Writes `dav2_weights.bin` to `0x8000_0000` (about 1.5 min). For each image, it writes the `.dav2img` data to `0x81E0_0000`, starts the frame, and reads the result from `0x81F1_0000`. `--camera` starts the HDMI camera loop. `--cpu-only` switches the accelerator off. | **`build/dav2/fpga_depth.npy`** (generated), one file per image with a suffix when there are several |
+| 7.2 | `tools/dav2_run_fpga.py` | Starts OpenOCD and loads `sw.elf`. Writes `dav2_weights.bin` to `0x8000_0000` (about 1.5 min). For each image, it writes the `.dav2img` data to `0x81E0_0000`, starts the frame, and reads the result from `0x81F1_0000`. `--camera` starts the HDMI camera loop. `--graph FILE` loads a graph file. `--cpu-only` switches the accelerator off. | **`build/dav2/fpga_depth.npy`** (generated), one file per image with a suffix when there are several |
 
 Example:
 

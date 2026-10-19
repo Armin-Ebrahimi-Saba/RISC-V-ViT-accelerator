@@ -160,6 +160,46 @@ void dav2_layernorm(const dav2_tensor_t *in, const int32_t *g_q15,
 
 /* out = a + b (elementwise, different input scales allowed). */
 void dav2_add(const dav2_tensor_t *a, const dav2_tensor_t *b, dav2_tensor_t *out);
+/* Pooling, integer only; the output keeps the input's scale. maxpool:
+ * k x k windows, stride, padding ignored. avgpool_global: one row, the mean
+ * of each channel, rounded half away from zero. */
+void dav2_maxpool(const dav2_tensor_t *in, int h, int w, int k, int stride, int pad,
+                  dav2_tensor_t *out);
+void dav2_avgpool_global(const dav2_tensor_t *in, dav2_tensor_t *out);
+
+/* ---- kernels for general models (dav2_ops_ext.c), CPU only ---- */
+
+/* elementwise functions for dav2_unary */
+enum {
+    DAV2_UN_RELU = 0, DAV2_UN_RELU6, DAV2_UN_SIGMOID, DAV2_UN_SILU, DAV2_UN_TANH,
+    DAV2_UN_HSIGMOID, DAV2_UN_HSWISH, DAV2_UN_GELU
+};
+/* out = f(in); RELU and RELU6 exact, GELU as dav2_gelu, the others
+ * through a 257-point table with linear interpolation */
+void dav2_unary(const dav2_tensor_t *in, int fn, dav2_tensor_t *out);
+/* grouped convolution (depthwise: groups = channels); weight rows
+ * (ky, kx, ci) over the group's cin / groups channels */
+void dav2_conv_grouped(const dav2_tensor_t *in, int h, int w, const dav2_qw_t *wt,
+                       int k, int stride, int pad, int groups, dav2_tensor_t *out);
+/* rows (axis 0) or channels (axis 1) start .. start + len - 1 */
+void dav2_slice(const dav2_tensor_t *in, int axis, int start, int len, dav2_tensor_t *out);
+/* [a, b] along rows (axis 0) or channels (axis 1), one common scale */
+void dav2_concat(const dav2_tensor_t *a, const dav2_tensor_t *b, int axis,
+                 dav2_tensor_t *out);
+/* softmax of each row; output scale 1/8191 */
+void dav2_softmax_rows(const dav2_tensor_t *in, dav2_tensor_t *out);
+/* a constant: n x c int16 values and their scale as (m, sh) */
+void dav2_const(const int16_t *q, const int32_t *scale, int n, int c, dav2_tensor_t *out);
+/* multi-head attention on qkv (N x 3C, columns q | k | v, each heads x D),
+ * scores multiplied by att_scale; output N x C with v's scale */
+void dav2_attention_mh(const dav2_tensor_t *qkv, int heads, dav2_xf_t att_scale,
+                       dav2_tensor_t *out);
+/* out = a op b; b of a's shape, one row (per channel) or one column
+ * (per row) */
+enum { DAV2_BIN_ADD = 0, DAV2_BIN_SUB, DAV2_BIN_MUL };
+void dav2_binary(const dav2_tensor_t *a, const dav2_tensor_t *b, int op, dav2_tensor_t *out);
+/* the LayerNorm epsilon as float32 bits (default 1e-6f, 0x358637bd) */
+extern uint32_t dav2_ln_eps_bits;
 
 void dav2_relu(dav2_tensor_t *t);
 /* dst = relu(src), in one pass (dst preallocated with src's shape) */
@@ -273,6 +313,8 @@ void dav2_conv2d_into(const dav2_tensor_t *in, int h, int w,
 dav2_tensor_t dav2_conv_transpose(const dav2_tensor_t *in, int h, int w,
                                   const dav2_qw_t *wt, int stride,
                                   int *oh, int *ow);
+void dav2_conv_transpose_into(const dav2_tensor_t *in, int h, int w,
+                              const dav2_qw_t *wt, int stride, dav2_tensor_t *out);
 
 /* ------------------------------------------------------------------ model */
 

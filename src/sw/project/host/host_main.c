@@ -15,6 +15,7 @@
 
 #include "../dav2.h"
 #include "../dav2_accel.h"
+#include "../dav2_graph.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -104,19 +105,41 @@ int main(int argc, char **argv)
     dav2_cfg_t cfg = { DAV2_INPUT_SIZE, DAV2_PATCH_GRID, DAV2_N_TOKENS };
 
     const int out_size = cfg.grid * DAV2_PATCH;
-    const int npix = out_size * out_size;
-    int16_t *depth_q = (int16_t *)host_alloc((size_t)npix * sizeof(int16_t));
-    float *depth = (float *)malloc((size_t)npix * sizeof(float));
-    dav2_xf_t depth_scale;
+    int npix = out_size * out_size;      /* the depth map; a graph sets its own */
 
 #ifdef DAV2_ACCEL_EMU
     /* the board's boot sequence: probe, then the GEMM and gather self-tests */
     dav2_accel_report();
     dav2_accel_check();
 #endif
+    /* DAV2_GRAPH=<file>: the graph interpreter instead of the fixed engine.
+     * The graph sets the output size. */
+    const char *graph_path = getenv("DAV2_GRAPH");
+    if (graph_path) {
+        FILE *fg = fopen(graph_path, "rb");
+        if (!fg) { perror(graph_path); return 1; }
+        fseek(fg, 0, SEEK_END);
+        long ng = ftell(fg);
+        fseek(fg, 0, SEEK_SET);
+        void *gr = host_alloc((size_t)ng);
+        if (fread(gr, 1, (size_t)ng, fg) != (size_t)ng) { perror("read graph"); return 1; }
+        fclose(fg);
+        if (dav2_graph_load(gr)) { fprintf(stderr, "graph rejected\n"); return 1; }
+        printf("graph: %s, %d outputs\n", graph_path, dav2_graph_output_count());
+        npix = dav2_graph_output_count();
+    }
+
+    int16_t *depth_q = (int16_t *)host_alloc((size_t)npix * sizeof(int16_t));
+    float *depth = (float *)malloc((size_t)npix * sizeof(float));
+    dav2_xf_t depth_scale;
+
     printf("running inference at %dx%d (%d patches)\n",
            cfg.size, cfg.size, cfg.grid * cfg.grid);
-    dav2_infer(&cfg, depth_q, &depth_scale);
+    if (graph_path) {
+        if (dav2_graph_run(depth_q, &depth_scale)) { fprintf(stderr, "graph run failed\n"); return 1; }
+    } else {
+        dav2_infer(&cfg, depth_q, &depth_scale);
+    }
 
     /* int16 + scale -> float32, the same conversion the board's runner does
      * on the PC (dav2_run_fpga.py): the product is exact in double, so
@@ -143,8 +166,8 @@ int main(int argc, char **argv)
 #endif
 
     FILE *o = fopen(argv[3], "wb");
-    fwrite(depth, sizeof(float), (size_t)out_size * out_size, o);
+    fwrite(depth, sizeof(float), (size_t)npix, o);
     fclose(o);
-    printf("wrote %s (%dx%d floats)\n", argv[3], out_size, out_size);
+    printf("wrote %s (%d floats)\n", argv[3], npix);
     return 0;
 }

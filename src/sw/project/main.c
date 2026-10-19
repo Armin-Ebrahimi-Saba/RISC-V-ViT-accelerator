@@ -43,6 +43,7 @@
 #include "dav2_accel.h"
 #include "dav2_blob_config.h"
 #include "dav2_camera.h"
+#include "dav2_graph.h"
 
 void dav2_selftest_report(void);
 
@@ -54,6 +55,12 @@ void dav2_selftest_report(void);
 #define GO_DONE     0xD0DEC0DEu   /* device: result printed, ready for the next */
 #define GO_CAMERA   0xCA3E2A00u   /* host: run on the HDMI camera, forever */
 #define DAV2_AUTOSTART_ADDR 0x81F00000u   /* simulation-only start token */
+
+/* Where the host puts the graph file (tools/dav2_graph.py), in the gap
+ * between the end of the blob and the image. Without a valid graph there
+ * the fixed sequence of dav2_engine.c runs. The runner writes either a
+ * graph or a zero word here, so no graph of an earlier session is used. */
+#define GRAPH_ADDR  0x81D00000u
 
 /* Where the host puts each input image. In the 8 MB gap between the end of
  * the blob and the start of the arena, so neither weights nor activations can
@@ -228,6 +235,17 @@ static void print_ascii_depth(const int16_t *q, dav2_xf_t scale, int size, int c
 /* Camera mode: capture a frame from the HDMI input, run the model, show the
  * depth map on the HDMI output, and repeat. Never returns. The host starts
  * it with dav2_go = GO_CAMERA (dav2_run_fpga.py --camera). */
+/* One inference: the graph if one was loaded, else the fixed engine. */
+static void run_model(const dav2_cfg_t *cfg, int16_t *depth, dav2_xf_t *depth_scale)
+{
+    if (dav2_graph_loaded()) {
+        if (dav2_graph_run(depth, depth_scale))
+            printf("graph: run failed\n");
+    } else {
+        dav2_infer(cfg, depth, depth_scale);
+    }
+}
+
 static void camera_loop(const dav2_cfg_t *cfg, int16_t *image, int16_t *depth)
 {
     printf("camera mode\n");
@@ -252,7 +270,7 @@ static void camera_loop(const dav2_cfg_t *cfg, int16_t *image, int16_t *depth)
         dav2_set_image(image, scale_bits);
         dav2_accel_force_cpu(dav2_cpu_only != 0);
         dav2_xf_t depth_scale;
-        dav2_infer(cfg, depth, &depth_scale);
+        run_model(cfg, depth, &depth_scale);
         uint64_t t2 = cycles64();
         cam_show(depth, cfg->size);
         uint64_t t3 = cycles64();
@@ -489,9 +507,23 @@ int main(void)
      * 25 MB weight transfer happens once per session instead of once per
      * image. */
     const int16_t *image = (const int16_t *)IMAGE_ADDR;
+
+    /* A graph sets the input size and the number of outputs; without one
+     * they are the fixed engine's (126 x 126 in, the depth map out). */
+    int in_size = cfg.size, out_count = out_size * out_size;
+    if (dav2_graph_load((const void *)GRAPH_ADDR) == 0) {
+        in_size = dav2_graph_input_size();
+        out_count = dav2_graph_output_count();
+        printf("graph: %lu operations, input %d x %d, %d outputs; the graph "
+               "interpreter runs the model\n",
+               (unsigned long)((const dav2_graph_hdr_t *)GRAPH_ADDR)->n_ops,
+               in_size, in_size, out_count);
+    } else {
+        printf("graph: none, the fixed engine runs the model\n");
+    }
     /* the image's float32 scale, used as its bit pattern only */
     const uint32_t *image_scale =
-        (const uint32_t *)(IMAGE_ADDR + (uint32_t)cfg.size * cfg.size * 3u * 2u);
+        (const uint32_t *)(IMAGE_ADDR + (uint32_t)in_size * in_size * 3u * 2u);
 
     printf("DAV2_READY\n");
     for (unsigned frame = 0;; frame++) {
@@ -510,7 +542,7 @@ int main(void)
         dav2_floatprof_reset();     /* count only this frame's float calls */
         uint64_t t0 = cycles64();
         dav2_xf_t depth_scale;
-        dav2_infer(&cfg, depth, &depth_scale);
+        run_model(&cfg, depth, &depth_scale);
         result_hdr[0] = depth_scale.m;
         result_hdr[1] = depth_scale.sh;
         uint64_t t1 = cycles64();
@@ -535,12 +567,13 @@ int main(void)
         dav2_accel_report();        /* jobs, cycles/beat and retries this frame */
         dav2_floatprof_report(t1 - t0);   /* prints only with build_flags.txt */
 
-        print_ascii_depth(depth, depth_scale, out_size, 63);
+        if (out_count == out_size * out_size)
+            print_ascii_depth(depth, depth_scale, out_size, 63);
 
         /* Tell the host where the depth map is; it fetches the bytes itself
          * (see dav2_run_fpga.py) and compares them bit-for-bit against the
          * host build of the same engine. */
-        printf("DAV2_RESULT_Q %d 0x%08x\n", out_size * out_size, (unsigned)RESULT_ADDR);
+        printf("DAV2_RESULT_Q %d 0x%08x\n", out_count, (unsigned)RESULT_ADDR);
         printf("DAV2_RESULT_END\n");
     }
 }

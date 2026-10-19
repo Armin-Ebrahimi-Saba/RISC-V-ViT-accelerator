@@ -255,7 +255,54 @@ static inline uint32_t softmax_p(uint32_t d, uint32_t cutoff, int j, uint32_t K,
     return p > 32767u ? 32767u : p;
 }
 
-/* scores -> Q15 probabilities, each row divided by its sum */
+/* round(v mult / 2^sh), half up: the requantisation job's rounding */
+static inline int32_t job_round(int32_t v, int32_t mult, int sh)
+{
+    return (int32_t)(((int64_t)v * mult + ((int64_t)1 << (sh - 1))) >> sh);
+}
+
+/* The exponential job's multiplier and shift, kf 512 with kf = score scale
+ * * log2(e). Returns 0 when the job cannot run: n odd, or the shift out of
+ * the job's range. Both softmax paths use it, so that they choose the same
+ * arithmetic for the same head. */
+static int attn_exp_params(const dav2_tensor_t *qkv, int n, const attn_bufs_t *b,
+                           int32_t *mult, int *sh)
+{
+    if (n & 1)
+        return 0;
+    dav2_xf_t kf = xf_mul(qkv->scale, qkv->scale);
+    kf.sh -= b->q_sh;
+    kf = xf_mul(kf, xf_from_f32_bits(0x3fb8aa3bu));          /* * log2(e) */
+    kf.sh -= 9;                                               /* * 512 */
+    if (kf.m <= 0 || kf.sh < 1 || kf.sh > 62)
+        return 0;
+    xf_to_mult(kf, mult, sh);
+    return 1;
+}
+
+/* The exponential job's table entry for v = r(s) - r(smax) (see
+ * exp_lut_build): 2^(v/512) in Q15, the exponent rounded to 2^-9. */
+static inline uint32_t exp_job_p(int32_t v, const uint16_t *e)
+{
+    if (v > 8191) v = 8191;                    /* the job saturates first */
+    if (v < -8191) v = -8191;
+    if (v > 0)
+        return 32767u;
+    const uint32_t k = (uint32_t)(-2 * v);
+    if (k >= (16u << 10))
+        return 0;
+    const uint32_t p = (uint32_t)e[k & 1023u] >> (k >> 10);
+    return p > 32767u ? 32767u : p;
+}
+
+/* scores -> Q15 probabilities, each row divided by its sum.
+ *
+ * When the exponential job could run for this head (attn_exp_params), this
+ * computes exactly what the job and attn_softmax_accel_sums/_norm compute:
+ * the exponent on the job's 2^-9 grid, and inv = (2^31 - 2^16) / sum
+ * rounded down. Then the CPU-only build, the host build and the board give
+ * the same depth map. Otherwise it keeps its own arithmetic below, which the
+ * accelerator path then uses as well. */
 static void attn_softmax(const dav2_tensor_t *qkv, int n, attn_bufs_t *b)
 {
     const int HD = DAV2_HEAD_DIM;
@@ -303,9 +350,40 @@ static void attn_softmax(const dav2_tensor_t *qkv, int n, attn_bufs_t *b)
     }
     const uint32_t over = 16u << 16;               /* underflows Q15 */
     const uint16_t *exp2t = b->exp2;
+    int32_t jmult = 0;
+    int jsh = 0;
+    const int job_form = attn_exp_params(qkv, n, b, &jmult, &jsh);
     for (int t = 0; t < n; t++) {
         uint32_t sum = 0;
         int16_t *pr = p16 + (size_t)t * Kp;
+        if (job_form) {
+            /* the score row, from one matrix or from its two halves */
+            const int32_t *sr = b->s ? b->s + (size_t)t * n : 0;
+            const int32_t *sh = s_hi + (size_t)t * n, *sl = s_lo + (size_t)t * n;
+            int32_t smax;
+            if (sr && b->sst) {
+                smax = b->sst[2 * t];
+            } else {
+                smax = -2147483647 - 1;
+                for (int m = 0; m < n; m++) {
+                    const int32_t sc = sr ? sr[m] : sh[m] * 16 + sl[m];
+                    if (sc > smax) smax = sc;
+                }
+            }
+            const int32_t bias = -job_round(smax, jmult, jsh);
+            for (int m = 0; m < n; m++) {
+                const int32_t sc = sr ? sr[m] : sh[m] * 16 + sl[m];
+                const uint32_t p = exp_job_p(job_round(sc, jmult, jsh) + bias, exp2t);
+                pr[m] = (int16_t)p;
+                sum += p;
+            }
+            /* as attn_softmax_accel_norm: p inv + 2^15 < 2^31, no clamp */
+            const uint32_t inv = (0x80000000u - 0x10000u) / (sum ? sum : 1u);
+            for (int m = 0; m < n; m++)
+                pr[m] = (int16_t)(((uint32_t)(uint16_t)pr[m] * inv + 32768u) >> 16);
+            for (int m = n; m < Kp; m++) pr[m] = 0;
+            continue;
+        }
         if (b->s) {
             /* one score matrix; the row maximum from the GEMM's statistics
              * (or found here without them) */
@@ -407,12 +485,6 @@ static void exp_lut_build(int16_t *E)
     }
 }
 
-/* round(v mult / 2^sh), half up: the requantisation job's rounding */
-static inline int32_t job_round(int32_t v, int32_t mult, int sh)
-{
-    return (int32_t)(((int64_t)v * mult + ((int64_t)1 << (sh - 1))) >> sh);
-}
-
 /* Start the exponential job for the head whose scores are b->s, b->sst:
  * 1 when started (then attn_softmax_accel_finish), 0 to use attn_softmax */
 /* The attention's matrices in the result RAM: S of one head at word
@@ -425,16 +497,9 @@ static int attn_softmax_accel_start(const dav2_tensor_t *qkv, int n, attn_bufs_t
                                     int lut_load, int s_cr, int32_t *msums)
 {
     const int Kp = (n + 3) & ~3;
-    if (!g_exp_lut || (n & 1))
-        return 0;
-    dav2_xf_t kf = xf_mul(qkv->scale, qkv->scale);
-    kf.sh -= b->q_sh;
-    kf = xf_mul(kf, xf_from_f32_bits(0x3fb8aa3bu));          /* * log2(e) */
-    kf.sh -= 9;                                               /* * 512 */
-    if (kf.m <= 0 || kf.sh < 1 || kf.sh > 62)
-        return 0;
     int32_t mult; int sh;
-    xf_to_mult(kf, &mult, &sh);
+    if (!g_exp_lut || !attn_exp_params(qkv, n, b, &mult, &sh))
+        return 0;
     for (int q = 0; q < n; q++) {
         b->epar[3 * q]     = mult;
         b->epar[3 * q + 1] = sh;
@@ -1043,6 +1108,56 @@ static void attention_all(const dav2_tensor_t *qkv, int n_tokens, dav2_tensor_t 
     }
 #undef LAP
     dav2_arena_release(mark);
+}
+
+/* --------------------------------------------- for the graph interpreter */
+
+/* The parts of a frame that dav2_graph.c needs from this file. They wrap
+ * the code that dav2_infer uses, so both paths compute the same. */
+
+int dav2_frame_setup(void)
+{
+    if (dav2_blob_check())
+        return -1;
+    if (!g_image) {
+        printf("dav2: no input image set (call dav2_set_image first)\n");
+        return -1;
+    }
+    dav2_prof_reset();
+    g_exp_lut = 0;
+    if (dav2_accel_lut_ok()) {
+        g_exp_lut = (int16_t *)dav2_arena_alloc(16384 * sizeof(int16_t));
+        if (g_exp_lut) exp_lut_build(g_exp_lut);
+    }
+    return 0;
+}
+
+void dav2_frame_finish(void)
+{
+    g_exp_lut = 0;
+}
+
+void dav2_image_tensor(dav2_tensor_t *t, int size)
+{
+    t->v = (int16_t *)g_image;
+    t->n = size * size;
+    t->c = 3;
+    t->scale = g_image_scale;
+    t->amax_q = -1;
+    t->rst = 0;
+    t->rsum = 0;
+}
+
+void dav2_attention(const dav2_tensor_t *qkv, const int16_t *cmax,
+                    const int16_t *cmin, dav2_tensor_t *ctx)
+{
+    ctx->scale = qkv->scale;            /* context inherits the v scale */
+    g_qkv_cmax = cmax;
+    g_qkv_cmin = cmin;
+    uint64_t t0 = dav2_cycles();
+    attention_all(qkv, qkv->n, ctx);
+    g_qkv_cmax = g_qkv_cmin = 0;
+    dav2_prof_add(DAV2_PROF_ATTENTION, dav2_cycles() - t0);
 }
 
 /* ------------------------------------------------------------- encoder */

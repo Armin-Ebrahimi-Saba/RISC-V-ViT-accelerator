@@ -1041,6 +1041,11 @@ requantisation job, whose parameters are per input row.
 | jobs per frame | 1304 | 1376 |
 | frame (model) | 105.1 | 97.5 |
 
+*Later fixed:* `attn_softmax` now uses the job's arithmetic whenever the
+job could run for the head (`attn_exp_params`). `dav2_host`,
+`dav2_host_emu`, `--cpu-only` and frames with a failed job give the same
+output again. The paragraph below describes the state of round twenty.
+
 **The output is no longer bit-identical to `dav2_host`.** The exponent is
 now on a grid of 2^−9 (rounded) instead of 2^−10 (truncated), and the
 normalisation rounds inv down instead of to nearest. `dav2_host` has no

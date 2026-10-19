@@ -157,6 +157,8 @@ void dav2_trace_tag(const char *t) { (void)t; }
 void dav2_dump(const char *path, const dav2_tensor_t *t) { (void)path; (void)t; }
 #endif
 
+uint32_t dav2_ln_eps_bits = 0x358637bdu;   /* 1e-6f */
+
 /* ------------------------------------------------------------------ arena */
 
 static uint8_t *arena_base;
@@ -1457,10 +1459,11 @@ static void layernorm_affine_cpu(const dav2_tensor_t *in, const int32_t *gq,
     if (!zc || !rowp || !par) { dav2_arena_release(mark); return; }
 
     /* per call: 1/C^2 and eps/s^2, eps = 1e-6 as in PyTorch (the exact
-     * float32 value 1e-6f, 0x358637bd) */
+     * float32 value 1e-6f, 0x358637bd) unless a graph sets another
+     * (dav2_ln_eps_bits) */
     const dav2_xf_t inv_c2 = xf_recip(xf_from_int((int64_t)C * C));
     const dav2_xf_t inv_s  = xf_recip(in->scale);
-    const dav2_xf_t eps_s2 = xf_mul(xf_from_f32_bits(0x358637bdu), xf_mul(inv_s, inv_s));
+    const dav2_xf_t eps_s2 = xf_mul(xf_from_f32_bits(dav2_ln_eps_bits), xf_mul(inv_s, inv_s));
     const int wide = (((uintptr_t)in->v | (uintptr_t)out->v) & 3u) == 0 && (C & 3) == 0;
     const int fast = wide;
     SUB_START();
@@ -2323,6 +2326,64 @@ void dav2_copy_relu(dav2_tensor_t *dst, const dav2_tensor_t *src)
     PROF_STOP(DAV2_PROF_ADD_RELU);
 }
 
+/* Max pooling, k x k windows with the given stride and zero padding
+ * treated as "no value" (PyTorch's -inf padding). The values are only
+ * compared, so the scale is the input's and the result is exact. */
+void dav2_maxpool(const dav2_tensor_t *in, int h, int w, int k, int stride, int pad,
+                  dav2_tensor_t *out)
+{
+    const int oh = (h + 2 * pad - k) / stride + 1;
+    const int ow = (w + 2 * pad - k) / stride + 1;
+    const int c = in->c;
+    int32_t omax = 0;
+    for (int oy = 0; oy < oh; oy++) {
+        for (int ox = 0; ox < ow; ox++) {
+            int16_t *o = out->v + ((size_t)oy * ow + ox) * c;
+            for (int ch = 0; ch < c; ch++) o[ch] = -32768;
+            for (int ky = 0; ky < k; ky++) {
+                const int y = oy * stride - pad + ky;
+                if (y < 0 || y >= h) continue;
+                for (int kx = 0; kx < k; kx++) {
+                    const int x = ox * stride - pad + kx;
+                    if (x < 0 || x >= w) continue;
+                    const int16_t *r = in->v + ((size_t)y * w + x) * c;
+                    for (int ch = 0; ch < c; ch++)
+                        if (r[ch] > o[ch]) o[ch] = r[ch];
+                }
+            }
+            for (int ch = 0; ch < c; ch++) {
+                const int32_t a = o[ch] < 0 ? -o[ch] : o[ch];
+                if (a > omax) omax = a;
+            }
+        }
+    }
+    out->n = oh * ow;
+    out->c = c;
+    out->scale = in->scale;
+    out->amax_q = omax;
+}
+
+/* Global average pooling: the mean of each channel over all rows, rounded
+ * half away from zero. The scale is the input's. */
+void dav2_avgpool_global(const dav2_tensor_t *in, dav2_tensor_t *out)
+{
+    const int n = in->n, c = in->c;
+    int32_t omax = 0;
+    for (int ch = 0; ch < c; ch++) {
+        int32_t sum = 0;                 /* n * 8191 < 2^31 for n < 262144 */
+        for (int i = 0; i < n; i++)
+            sum += in->v[(size_t)i * c + ch];
+        const int32_t q = sum >= 0 ? (sum + n / 2) / n : -((-sum + n / 2) / n);
+        out->v[ch] = (int16_t)q;
+        const int32_t a = q < 0 ? -q : q;
+        if (a > omax) omax = a;
+    }
+    out->n = 1;
+    out->c = c;
+    out->scale = in->scale;
+    out->amax_q = omax;
+}
+
 /* GELU is an elementwise map on a 14-bit input, so a 257-entry table with
  * linear interpolation reproduces it to well below quantisation noise. The
  * table costs 257 float evaluations per call, versus 126k for direct
@@ -2822,13 +2883,23 @@ dav2_tensor_t dav2_conv_transpose(const dav2_tensor_t *in, int h, int w,
                                   const dav2_qw_t *wt, int stride,
                                   int *oh_out, int *ow_out)
 {
+    dav2_tensor_t out = dav2_tensor_new(h * stride * w * stride, wt->m / (stride * stride));
+    dav2_conv_transpose_into(in, h, w, wt, stride, &out);
+    if (oh_out) *oh_out = h * stride;
+    if (ow_out) *ow_out = w * stride;
+    return out;
+}
+
+void dav2_conv_transpose_into(const dav2_tensor_t *in, int h, int w,
+                              const dav2_qw_t *wt, int stride, dav2_tensor_t *out_t)
+{
     /* wt is (stride*stride*Cout) x Cin: each input pixel expands into a
      * contiguous (ky, kx, cout) run, which is then scattered into the NHWC
      * output image. */
     const int cout = wt->m / (stride * stride);
-    const int oh = h * stride, ow = w * stride;
+    const int ow = w * stride;
+    dav2_tensor_t out = *out_t;
 
-    dav2_tensor_t out = dav2_tensor_new(oh * ow, cout);
     const size_t mark = dav2_arena_mark();
     dav2_tensor_t flat = dav2_tensor_new(h * w, wt->m);
     dav2_qgemm(in, wt, &flat);
@@ -2849,8 +2920,5 @@ dav2_tensor_t dav2_conv_transpose(const dav2_tensor_t *in, int h, int w,
     out.scale = flat.scale;
     out.amax_q = flat.amax_q;
     dav2_arena_release(mark);
-
-    if (oh_out) *oh_out = oh;
-    if (ow_out) *ow_out = ow;
-    return out;
+    *out_t = out;
 }

@@ -10,11 +10,11 @@ BUILD   ?= ../../../../build/dav2
 
 SRCS = host_main.c host_stubs.c \
        ../dav2_ops.c ../dav2_engine.c ../dav2_blob.c \
-       ../dav2_accel.c
+       ../dav2_accel.c ../dav2_graph.c ../dav2_ops_ext.c
 
 all: dav2_host
 
-dav2_host: $(SRCS) ../dav2.h ../dav2_blob_config.h
+dav2_host: $(SRCS) ../dav2.h ../dav2_blob_config.h ../dav2_graph.h
 	$(CC) $(CFLAGS) -I.. -o $@ $(SRCS) -lm
 
 run: dav2_host

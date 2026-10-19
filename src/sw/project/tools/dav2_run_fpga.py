@@ -65,6 +65,7 @@ GO_FRAME   = 0xF00DF00D   # host -> device: a new image is at IMAGE_ADDR
 GO_DONE    = 0xD0DEC0DE   # device -> host: result printed, ready for the next
 GO_CAMERA  = 0xCA3E2A00   # host -> device: run on the HDMI camera, forever
 IMAGE_ADDR = 0x81E00000   # where each input image goes; see main.c
+GRAPH_ADDR = 0x81D00000   # the graph file (dav2_graph.py), or a zero word
 # The result's address is not hard-coded here: the program prints it in its
 # "DAV2_RESULT_Q <count> <addr>" line, so main.c owns that number.
 
@@ -460,6 +461,9 @@ def save_result(raw, out_path):
     count = len(raw) // 4
     side = int(round(count ** 0.5))
     vals = struct.unpack("<%df" % count, raw[:count * 4])
+    # a square map (the depth) as side x side; other outputs (a graph's,
+    # for example class scores) as a vector
+    shape = "(%d, %d)" % (side, side) if side * side == count and count > 1 else "(%d,)" % count
 
     # Write the .npy by hand rather than importing numpy.
     #
@@ -468,15 +472,14 @@ def save_result(raw, out_path):
     # ImportError after the run has already succeeded is not acceptable. The
     # v1.0 format is a short ASCII header plus raw little-endian data, so
     # there is nothing here worth a dependency.
-    hdr = ("{'descr': '<f4', 'fortran_order': False, 'shape': (%d, %d), }"
-           % (side, side))
+    hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': %s, }" % shape
     hdr += " " * (64 - ((10 + len(hdr) + 1) % 64)) + "\n"
     with open(out_path, "wb") as f:
         f.write(b"\x93NUMPY\x01\x00")
         f.write(struct.pack("<H", len(hdr)))
         f.write(hdr.encode("ascii"))
         f.write(raw[:count * 4])
-    print(f"saved {out_path} ({side}x{side}, "
+    print(f"saved {out_path} ({shape}, "
           f"range {min(vals):.4f}..{max(vals):.4f})")
 
 
@@ -503,6 +506,8 @@ def main():
     ap.add_argument("--camera", action="store_true",
                     help="run on the HDMI camera input and show the depth map on "
                          "the HDMI output, until Ctrl-C (student_hdmi.sv)")
+    ap.add_argument("--graph", help="a graph file from dav2_graph.py: the graph "
+                    "interpreter runs the model instead of the fixed engine")
     ap.add_argument("--timeout", type=float, default=3600.0,
                     help="seconds to wait for inference to finish")
     args = ap.parse_args()
@@ -514,6 +519,11 @@ def main():
         verify_blob(ocd, args.blob)
         if args.verify_sampled:
             verify_blob_sampled(ocd, args.blob)
+        if args.graph:
+            ocd.cmd(f"load_image {{{Path(args.graph).resolve()}}} 0x{GRAPH_ADDR:08x} bin")
+            print(f"graph {args.graph} at 0x{GRAPH_ADDR:08x}", flush=True)
+        else:
+            ocd.writeword(GRAPH_ADDR, 0)   # no graph of an earlier session
         ensure_running(ocd)
         if args.cpu_only:
             # read by the program before every frame (main.c, dav2_cpu_only)
