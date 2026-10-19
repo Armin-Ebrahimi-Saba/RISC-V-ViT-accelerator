@@ -39,9 +39,16 @@ module student (
 );
 
   logic [7:0] led;
+  logic       hdmi_rx_sda_oe, hdmi_rx_hpa, hdmi_rx_txen, hdmi_tx_clk;
+  logic [2:0] hdmi_tx;
   assign userio_o = '{
-    led: led,
-    default: '0
+    led:            led,
+    hdmi_rx_sda_oe: hdmi_rx_sda_oe,
+    hdmi_rx_hpa:    hdmi_rx_hpa,
+    hdmi_rx_txen:   hdmi_rx_txen,
+    hdmi_tx_clk:    hdmi_tx_clk,
+    hdmi_tx:        hdmi_tx,
+    default:        '0
   };
 
   assign irq_o         = '0;
@@ -59,18 +66,20 @@ module student (
   //
   //   0x2000_0000  student_dma
   //   0x2001_0000  student_gemm   (int8 GEMM accelerator, see student_gemm.sv)
+  //   0x2002_0000  student_hdmi   (camera in, monitor out, 128 KB, see student_hdmi.sv)
   //
   // Requests are steered by address on the way down and merged by the
   // standard TL-UL sockets on the way up.
 
-  tlul_pkg::tl_h2d_t fast_h2d [2];
-  tlul_pkg::tl_d2h_t fast_d2h [2];
+  tlul_pkg::tl_h2d_t fast_h2d [3];
+  tlul_pkg::tl_d2h_t fast_d2h [3];
   logic [1:0]        fast_sel;
 
   always_comb begin
     unique case (tl_device_fast_i.a_address[27:16])
       12'h000: fast_sel = 2'd0;   // student_dma
       12'h001: fast_sel = 2'd1;   // student_gemm
+      12'h002, 12'h003: fast_sel = 2'd2;   // student_hdmi
       default: fast_sel = 2'd3;   // out of range -> socket returns an error
     endcase
   end
@@ -81,7 +90,7 @@ module student (
   // side of the socket cuts it, at the cost of one cycle each way on fast
   // window accesses -- which are register pokes, so the latency is irrelevant.
   tlul_socket_1n #(
-    .N(2),
+    .N(3),
     .HReqPass(1'b0),
     .HRspPass(1'b0)
   ) fast_split_i (
@@ -141,6 +150,24 @@ module student (
     .tl_i      (fast_h2d[1]),
     .tl_host_o (host_h2d[1]),
     .tl_host_i (host_d2h[1])
+  );
+
+  // HDMI camera input and monitor output. The TMDS pins are buffered in
+  // rvlab_fpga_top; this module gets the single-ended signals.
+  student_hdmi hdmi_i (
+    .clk_i,
+    .rst_ni,
+    .tl_i        (fast_h2d[2]),
+    .tl_o        (fast_d2h[2]),
+    .rx_clk_i    (userio_i.hdmi_rx_clk),
+    .rx_i        (userio_i.hdmi_rx),
+    .rx_scl_i    (userio_i.hdmi_rx_scl),
+    .rx_sda_i    (userio_i.hdmi_rx_sda),
+    .rx_sda_oe_o (hdmi_rx_sda_oe),
+    .rx_hpa_o    (hdmi_rx_hpa),
+    .rx_txen_o   (hdmi_rx_txen),
+    .tx_clk_o    (hdmi_tx_clk),
+    .tx_o        (hdmi_tx)
   );
 
 endmodule

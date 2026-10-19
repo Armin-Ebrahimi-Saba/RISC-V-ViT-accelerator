@@ -92,6 +92,11 @@ set_property -dict { PACKAGE_PIN W2    IOSTANDARD TMDS_33  } [get_ports { hdmi_r
 set_property -dict { PACKAGE_PIN V2    IOSTANDARD TMDS_33  } [get_ports { hdmi_rx_n[2] }]; #IO_L2N_T0_34 Sch=hdmi_rx_n[2]
 set_property -dict { PACKAGE_PIN U2    IOSTANDARD TMDS_33  } [get_ports { hdmi_rx_p[2] }]; #IO_L2P_T0_34 Sch=hdmi_rx_p[2]
 
+# HDMI input clock: 720p60, 74.25 MHz (student_hdmi.sv). The pixel and serial
+# clocks are generated from it by an MMCM; they are asynchronous to the rest.
+create_clock -add -name hdmi_rx_clk -period 13.468 [get_ports hdmi_rx_clk_p]
+set_clock_groups -group [get_clocks -include_generated_clocks hdmi_rx_clk] -asynchronous
+
 
 # HDMI out
 set_property -dict { PACKAGE_PIN AA4   IOSTANDARD LVCMOS33 } [get_ports { hdmi_tx_cec }]; #IO_L11N_T1_SRCC_34 Sch=hdmi_tx_cec

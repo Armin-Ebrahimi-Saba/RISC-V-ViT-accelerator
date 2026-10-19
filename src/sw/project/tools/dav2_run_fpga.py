@@ -63,6 +63,7 @@ GO_ADDR = 0x8F000000
 GO_MAGIC = 0xD00DFEED
 GO_FRAME   = 0xF00DF00D   # host -> device: a new image is at IMAGE_ADDR
 GO_DONE    = 0xD0DEC0DE   # device -> host: result printed, ready for the next
+GO_CAMERA  = 0xCA3E2A00   # host -> device: run on the HDMI camera, forever
 IMAGE_ADDR = 0x81E00000   # where each input image goes; see main.c
 # The result's address is not hard-coded here: the program prints it in its
 # "DAV2_RESULT_Q <count> <addr>" line, so main.c owns that number.
@@ -499,6 +500,9 @@ def main():
                     help="run the whole model on the RISC-V core, without the "
                          "accelerator (the output then matches dav2_host, not "
                          "dav2_host_emu); expect a much longer frame time")
+    ap.add_argument("--camera", action="store_true",
+                    help="run on the HDMI camera input and show the depth map on "
+                         "the HDMI output, until Ctrl-C (student_hdmi.sv)")
     ap.add_argument("--timeout", type=float, default=3600.0,
                     help="seconds to wait for inference to finish")
     args = ap.parse_args()
@@ -521,6 +525,18 @@ def main():
         ocd.writeword(go, GO_MAGIC)
         text = wait_for_marker(ocd, "DAV2_READY", timeout=120, buf=text)
         print("weights accepted; device is serving frames", flush=True)
+
+        if args.camera:
+            # the program loops on its own from here; only print its output
+            ocd.writeword(go, GO_CAMERA)
+            print("camera mode, Ctrl-C to stop", flush=True)
+            try:
+                while True:
+                    text = wait_for_marker(ocd, "CAM_FRAME_END", timeout=args.timeout)
+                    text = ""
+            except KeyboardInterrupt:
+                print("\nstopped", flush=True)
+            return
 
         # Build the list of images to run. With none given, run the demo
         # picture the exporter baked in, so the default invocation still

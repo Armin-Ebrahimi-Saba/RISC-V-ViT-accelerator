@@ -121,7 +121,7 @@ class RvlabFpgaTop(Block):
             t.read_checkpoint(syn.dcp)
             t.link_design(name=self.name)
             
-            t.place_design()
+            t.place_design(directive="AltSpreadLogic_high")
             t.route_design()
 
             t.write_checkpoint(r.dcp)

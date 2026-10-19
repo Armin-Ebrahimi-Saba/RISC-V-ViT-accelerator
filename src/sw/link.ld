@@ -23,7 +23,7 @@ SECTIONS
   /* _memory_init_start = .; */
 
   .bss : { *(.bss .eh_frame .sbss) }
-  _main_stack_top = 0x00038000;
+  _main_stack_top = 0x0003C000;
   _irq_stack_top = 0x0003F000;
   hostio = 0x0003F000;
 }

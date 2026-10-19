@@ -42,6 +42,7 @@
 #include "dav2.h"
 #include "dav2_accel.h"
 #include "dav2_blob_config.h"
+#include "dav2_camera.h"
 
 void dav2_selftest_report(void);
 
@@ -51,6 +52,7 @@ void dav2_selftest_report(void);
 #define GO_MAGIC    0xD00DFEEDu   /* host: weights are loaded and verified */
 #define GO_FRAME    0xF00DF00Du   /* host: a new image is at IMAGE_ADDR, run it */
 #define GO_DONE     0xD0DEC0DEu   /* device: result printed, ready for the next */
+#define GO_CAMERA   0xCA3E2A00u   /* host: run on the HDMI camera, forever */
 #define DAV2_AUTOSTART_ADDR 0x81F00000u   /* simulation-only start token */
 
 /* Where the host puts each input image. In the 8 MB gap between the end of
@@ -220,6 +222,51 @@ static void print_ascii_depth(const int16_t *q, dav2_xf_t scale, int size, int c
             putchar(ramp[idx]);
         }
         putchar('\n');
+    }
+}
+
+/* Camera mode: capture a frame from the HDMI input, run the model, show the
+ * depth map on the HDMI output, and repeat. Never returns. The host starts
+ * it with dav2_go = GO_CAMERA (dav2_run_fpga.py --camera). */
+static void camera_loop(const dav2_cfg_t *cfg, int16_t *image, int16_t *depth)
+{
+    printf("camera mode\n");
+    cam_report();
+    /* Each inference leaves about 5 MB in the arena. Frame 0 may keep data
+     * that later frames reuse, so the arena is released to the mark taken
+     * after frame 0. */
+    size_t mark = 0;
+    for (unsigned frame = 0;; frame++) {
+        if (frame > 0)
+            dav2_arena_release(mark);
+        uint32_t scale_bits;
+        uint64_t t0 = cycles64();
+        while (cam_grab(image, &scale_bits, cfg->size, 200u) != 0) {
+            printf("frame %u: no camera picture\n", frame);
+            cam_report();
+            uint64_t tw = cycles64();
+            while (cycles64() - tw < 50000000ull)   /* 1 s */
+                ;
+        }
+        uint64_t t1 = cycles64();
+        dav2_set_image(image, scale_bits);
+        dav2_accel_force_cpu(dav2_cpu_only != 0);
+        dav2_xf_t depth_scale;
+        dav2_infer(cfg, depth, &depth_scale);
+        uint64_t t2 = cycles64();
+        cam_show(depth, cfg->size);
+        uint64_t t3 = cycles64();
+        if (frame == 0)
+            mark = dav2_arena_mark();
+        if (dav2_arena_failed) {
+            printf("FATAL: activation arena exhausted\n");
+            for (;;)
+                ;
+        }
+        printf("frame %u: capture %u ms, model %u ms, display %u ms\n", frame,
+               (unsigned)((t1 - t0) / 50000u), (unsigned)((t2 - t1) / 50000u),
+               (unsigned)((t3 - t2) / 50000u));
+        printf("CAM_FRAME_END\n");
     }
 }
 
@@ -449,8 +496,10 @@ int main(void)
     printf("DAV2_READY\n");
     for (unsigned frame = 0;; frame++) {
         dav2_go = GO_DONE;
-        while (dav2_go != GO_FRAME)
+        while (dav2_go != GO_FRAME && dav2_go != GO_CAMERA)
             ;
+        if (dav2_go == GO_CAMERA)
+            camera_loop(&cfg, (int16_t *)IMAGE_ADDR, depth);
 
         dav2_set_image(image, *image_scale);
         printf("frame %u: image scale bits %08x\n", frame, (unsigned)*image_scale);
