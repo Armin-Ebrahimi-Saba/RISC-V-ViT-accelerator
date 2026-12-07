@@ -5,9 +5,9 @@
 This is the front end of the graph compiler. The pipeline is
 
     PyTorch model --torch-mlir--> TOSA (MLIR text) --this file--> weights.bin + graph.bin
+    ONNX model    --torch-mlir--> TOSA (MLIR text) --this file--> weights.bin + graph.bin
 
-TOSA from another source (for example ONNX through onnx-mlir or IREE) can
-be given as text in the same way. The builder, the memory planner and the
+TOSA from another source can be given as text in the same way. The builder, the memory planner and the
 file format are in dav2_graph.py; the interpreter is dav2_graph.c.
 
 Requirements: the torch-mlir wheel (pip install torch-mlir), which brings
@@ -39,8 +39,13 @@ The arithmetic on the board is the engine's: int8 weights per output row,
 int16 activations with one scale per tensor, integer requantisation. So
 the CPU and the accelerator give the same bits.
 
+A model with several outputs gets one output: each output flattened
+(row-major, in its logical shape), joined in the order of the model's
+outputs. All of them then share one scale.
+
 Usage:
     python dav2_graph_tosa.py model.mlir OUT_DIR       # TOSA text in
+    python dav2_graph_tosa.py model.onnx OUT_DIR [--size S]   # ONNX in
     from dav2_graph_tosa import compile_model          # a PyTorch module in
     compile_model(model, size, OUT_DIR)
 """
@@ -177,8 +182,86 @@ def export_tosa(model, size):
     import torch
     from torch_mlir import fx
 
-    mod = fx.export_and_import(model.eval(), torch.zeros(1, 3, size, size), output_type="tosa")
-    return str(mod)
+    from torch_mlir.extras.fx_decomp_util import get_decomposition_table
+
+    # keep 2-D resizing whole: torch-mlir then writes one tosa.resize instead
+    # of about 180 gather and arithmetic operations per resize
+    tab = get_decomposition_table()
+    for op in [k for k in tab if "upsample_bilinear2d" in str(k) or "upsample_nearest2d" in str(k)]:
+        del tab[op]
+    mod = fx.export_and_import(model.eval(), torch.zeros(1, 3, size, size), output_type="tosa",
+                               decomposition_table=tab)
+    return fix_nearest(str(mod))
+
+
+def fix_nearest(text):
+    """torch-mlir lowers a nearest resize only with floor rounding (PyTorch's
+    "nearest", ONNX nearest_mode "floor"), but writes offset 0. TOSA rounds a
+    fraction of one half up, so offset 0 gives round(o d / n), not
+    floor(o d / n). Offset -n/2 gives the floor exactly. This sets it on
+    every NEAREST_NEIGHBOR resize of torch-mlir's output."""
+    shapes = dict(re.findall(r"(%[\w.]+) = tosa.const_shape\s+\{values = dense<([^>]*)>", text))
+    pat = re.compile(r"^(\s*)(%[\w.]+) = tosa.resize (%[\w.]+), (%[\w.]+), (%[\w.]+), "
+                     r"(%[\w.]+) \{mode = NEAREST_NEIGHBOR\}(.*)$", re.M)
+
+    def vals(v, k):
+        d = [int(t) for t in shapes[v].strip("[]").split(",")]
+        return d * k if len(d) == 1 else d
+
+    def shape_const(ind, name, d):
+        return f"{ind}{name} = tosa.const_shape {{values = dense<{d}> : " \
+               f"tensor<{len(d)}xindex>}} : () -> !tosa.shape<{len(d)}>\n"
+
+    def sub(m):
+        ind, res, x, sc, off, border, rest = m.groups()
+        n, o, b = vals(sc, 4), vals(off, 2), vals(border, 2)
+        pre = ""
+        if n[0] % 2 or n[2] % 2:            # an odd n: the same ratio with 2n / 2d
+            n, o, b = [2 * v for v in n], [2 * v for v in o], [2 * v for v in b]
+            sc = f"%nn_sc_{res[1:]}"
+            pre += shape_const(ind, sc, n)
+        # the output size depends on border - offset: keep it
+        o2 = [-n[0] // 2, -n[2] // 2]
+        b2 = [b[0] + o2[0] - o[0], b[1] + o2[1] - o[1]]
+        off, border = f"%nn_off_{res[1:]}", f"%nn_border_{res[1:]}"
+        pre += shape_const(ind, off, o2) + shape_const(ind, border, b2)
+        return f"{pre}{ind}{res} = tosa.resize {x}, {sc}, {off}, {border} " \
+               f"{{mode = NEAREST_NEIGHBOR}}{rest}"
+
+    return pat.sub(sub, text)
+
+
+def onnx_to_tosa(path, size=None):
+    """An ONNX file -> TOSA text (torch-mlir's ONNX importer). size: set the
+    input to 1 x 3 x size x size (for fully convolutional models)."""
+    import onnx
+    from onnx import version_converter
+    from torch_mlir import ir
+    from torch_mlir.compiler_utils import run_pipeline_with_repro_report
+    from torch_mlir.dialects import torch as torch_d
+    from torch_mlir.extras import onnx_importer
+
+    m = onnx.load(str(path))
+    # torch-mlir's ONNX rules cover recent opsets only (MaxPool needs >= 12)
+    if max(o.version for o in m.opset_import if o.domain in ("", "ai.onnx")) < 17:
+        m = version_converter.convert_version(m, 17)
+    if size is not None:
+        dims = m.graph.input[0].type.tensor_type.shape.dim
+        dims[2].dim_value = dims[3].dim_value = size
+        del m.graph.value_info[:]
+        for o in m.graph.output:
+            o.type.tensor_type.ClearField("shape")
+    m = onnx.shape_inference.infer_shapes(m, strict_mode=True)
+    ctx = ir.Context()
+    torch_d.register_dialect(ctx)
+    mi = onnx_importer.ModelInfo(m)
+    mod = mi.create_module(context=ctx).operation
+    onnx_importer.NodeImporter.define_function(mi.main_graph, mod).import_all()
+    run_pipeline_with_repro_report(
+        mod, "builtin.module(torch-onnx-to-torch-backend-pipeline)", "ONNX to torch")
+    run_pipeline_with_repro_report(
+        mod, "builtin.module(torch-backend-to-tosa-backend-pipeline)", "torch to TOSA")
+    return fix_nearest(str(mod))
 
 
 # ======================================================================
@@ -734,6 +817,19 @@ class Act:
         return list(self.imap.shape)
 
 
+class ReluIn:
+    """a ReLU whose only use is a convolution: the convolution applies it to
+    its input while gathering (relu_in, CTRL.grelu); any other use makes
+    the ReLU an operation of its own"""
+
+    def __init__(self, x):
+        self.x = x
+
+    @property
+    def shape(self):
+        return self.x.shape
+
+
 class _Core:
     """the state of one kernel call that is not emitted yet"""
 
@@ -878,6 +974,9 @@ class Emitter:
         tensor exactly once (otherwise it is gathered into a new tensor);
         False for operations that read through any index map themselves."""
         x = self.val(v) if isinstance(v, str) else v
+        if isinstance(x, ReluIn):
+            b = self.act(x.x)
+            x = Act(self.g.unary(b.t, 0), b.imap)
         if isinstance(x, Pending):
             x = self.materialize(x)
         elif isinstance(x, np.ndarray):
@@ -911,10 +1010,15 @@ class Emitter:
             return Act(p.done.t, p.imap)
         g, W = self.g, self.W
         res = p.res.t if p.res is not None else None
+        relu6_done = False
         if p.kind == "conv":
             w = p.w * p.a[:, None, None, None]                 # (O, kh, kw, I)
             b = p.bias * p.a + p.b
-            t = self._conv_split(p.x, p.h, p.wd, w, b, p.k, p.stride, p.pad, res, p.relu)
+            # ReLU6 in the same call (relu 2), unless GELU follows
+            relu = 2 if (p.relu6 and not p.gelu) else p.relu
+            relu6_done = relu == 2
+            t = self._conv_split(p.x, p.h, p.wd, w, b, p.k, p.stride, p.pad, res, relu,
+                                 getattr(p, "relu_in", False))
             if p.gelu:
                 t = g.unary(t, UN_GELU)
         elif p.kind == "linear":
@@ -941,10 +1045,13 @@ class Emitter:
                 k, stride, pad, groups = 1, 1, 0, p.x.t.c
                 h, wd = p.x.t.n, 1
             name = W.qw(w, b)
-            t, _, _ = g.conv_g(p.x.t, h, wd, name, k, stride, pad, groups)
+            fuse = (bool(p.relu) or p.relu6) and res is None   # ReLU(6) in the same call
+            relu6_done = fuse and p.relu6
+            t, _, _ = g.conv_g(p.x.t, h, wd, name, k, stride, pad, groups,
+                               (2 if p.relu6 else 1) if fuse else 0)
             if res is not None:
                 t = g.add(t, res)
-            if p.relu:
+            if p.relu and not fuse:
                 t = g.unary(t, 0)
         elif p.kind == "convt":
             O, k = p.c, p.k
@@ -967,31 +1074,36 @@ class Emitter:
                 t = g.unary(t, 0)
         else:
             raise Unsupported(f"pending {p.kind}")
-        if p.relu6:
+        if p.relu6 and not relu6_done:
             t = g.unary(t, UN_RELU6)
         p.done = Act(t, p.imap)
         return Act(t, p.imap)
 
-    def _conv_split(self, x, h, wd, w, b, k, stride, pad, res, relu):
+    def _conv_split(self, x, h, wd, w, b, k, stride, pad, res, relu, relu_in=False):
         """a convolution, cut into input-channel chunks when K is too large:
         chunk 0 has the bias, each later chunk adds the previous result as its
         residual; the ReLU on the last"""
         g, W = self.g, self.W
         cin = w.shape[3]
-        per = max(1, K_MAX // (k * k))
+        # per chunk: K within K_MAX and within one gather job (2048), a
+        # multiple of 4 channels so the block can read the range in place
+        per = max(1, min(K_MAX, 2048) // (k * k))
+        if per >= 4:
+            per &= ~3
         if cin <= per:
             name = W.qw(w.reshape(w.shape[0], -1), b)
             t, _, _ = g.conv(x.t, h, wd, name, k, stride=stride, pad=pad,
-                             relu=1 if relu else 0, res=res)
+                             relu=relu, relu_in=int(relu_in), res=res)
             return t
         t = res
         for c0 in range(0, cin, per):
             c1 = min(cin, c0 + per)
-            xs = g.slice(x.t, 1, c0, c1 - c0)
             name = W.qw(w[:, :, :, c0:c1].reshape(w.shape[0], -1), b if c0 == 0 else None)
             last = c1 == cin
-            t, _, _ = g.conv(xs, h, wd, name, k, stride=stride, pad=pad,
-                             relu=1 if (relu and last) else 0, res=t)
+            # the channel range of x, read in place (no slice copy)
+            t, _, _ = g.conv(x.t, h, wd, name, k, stride=stride, pad=pad,
+                             relu=relu if last else 0, relu_in=int(relu_in), res=t,
+                             chan=(c0, c1 - c0))
         return t
 
     # -- one node -----------------------------------------------------------
@@ -1022,6 +1134,40 @@ class Emitter:
         x = self.val(ins[0])
         return self.view(x, x.imap.reshape(n.shape), ins[0])
 
+    def op_resize(self, n, ins, at):
+        """nearest-neighbour resizing: an index map, no kernel. TOSA's rule:
+        y = o * scale_d + offset, i = floor(y / scale_n), plus 1 when the
+        fraction is at least one half, clamped to the input.
+        Bilinear resizing with align_corners (y = o (ih - 1) / (oh - 1),
+        offset 0) is the engine's interpolation (OP_INTERP, Q8 weights)."""
+        x = self.val(ins[0])
+        sc = [int(v) for v in self.consts[ins[1]]]
+        off = [int(v) for v in self.consts[ins[2]]]
+        _, ih, iw, C = x.imap.shape
+        _, oh, ow, _ = n.shape
+        if "BILINEAR" in str(at.get("mode")):
+            corners = (off == [0, 0] and oh > 1 and ow > 1 and ih > 1 and iw > 1
+                       and sc[0] * (ih - 1) == sc[1] * (oh - 1)
+                       and sc[2] * (iw - 1) == sc[3] * (ow - 1))
+            # half-pixel centres: y / n = (o + 1/2) ih / oh - 1/2
+            half = (sc[0] * ih == sc[1] * oh and sc[2] * iw == sc[3] * ow
+                    and 2 * off[0] == sc[1] - sc[0] and 2 * off[1] == sc[3] - sc[2])
+            if not corners and not half:
+                raise Unsupported(f"{n.name}: bilinear resize (scale {sc}, offset {off})")
+            x = self.as_rows(self.act(ins[0], dense=False), C)
+            return Act(self.g.interp(x.t, ih, iw, oh, ow, half=not corners), canon(n.shape))
+        if "NEAREST" not in str(at.get("mode")):
+            raise Unsupported(f"{n.name}: resize mode {at.get('mode')}")
+
+        def src(o, i, sn, sd, of):
+            y = np.arange(o) * sd + of
+            i0 = y // sn
+            return np.clip(np.where(2 * (y - i0 * sn) >= sn, i0 + 1, i0), 0, i - 1)
+
+        iy = src(oh, ih, sc[0], sc[1], off[0])
+        ix = src(ow, iw, sc[2], sc[3], off[1])
+        return self.view(x, x.imap[:, iy][:, :, ix], ins[0])
+
     def op_cast(self, n, ins, at):
         return self.val(ins[0])
 
@@ -1035,7 +1181,9 @@ class Emitter:
         return self.view(x, x.imap[tuple(slice(s, s + z) for s, z in zip(st, sz))], ins[0])
 
     def _conv_common(self, n, ins, at, kind):
-        x = self.act(ins[0], dense=False)
+        v = self.val(ins[0])
+        relu_in = isinstance(v, ReluIn) and kind == "conv"
+        x = self.act(v.x if relu_in else ins[0], dense=False)
         pad = at["pad"]
         stride = at["stride"]
         if at.get("dilation", [1, 1]) != [1, 1]:
@@ -1049,7 +1197,25 @@ class Emitter:
             raise Unsupported(f"{n.name}: kernel is not square")
         p, s = pad[0], stride[0]
         if pad[2] != p or pad[1] > p or pad[3] > p:
-            raise Unsupported(f"{n.name}: padding {pad}")
+            # Asymmetric padding (TensorFlow's "same" for stride 2: 0 before,
+            # 1 after) as symmetric padding p = max(pad) with a larger
+            # kernel k' = k + 2p - before - after; the original taps sit at
+            # offset p - before, the others are zero. Output row y reads
+            # rows s y - p + j, so the same rows as before, and the output
+            # size is the same.
+            pt, pb, pl, pr = pad
+            p = max(pad)
+            ky, kx = k + 2 * p - pt - pb, k + 2 * p - pl - pr
+            if ky != kx:
+                raise Unsupported(f"{n.name}: padding {pad}")
+            oy, ox = p - pt, p - pl
+            if kind == "conv":                                  # (O, kh, kw, I)
+                w2 = np.zeros((w.shape[0], ky, ky, w.shape[3]))
+                w2[:, oy:oy + k, ox:ox + k, :] = w
+            else:                                               # (kh, kw, C, M)
+                w2 = np.zeros((ky, ky, w.shape[2], w.shape[3]))
+                w2[oy:oy + k, ox:ox + k] = w
+            w, k = w2, ky
         x, H, Wd = self.uncrop(x, k, s, p, n.shape[1:3])
         oh, ow = (H + 2 * p - k) // s + 1, (Wd + 2 * p - k) // s + 1
         if [oh, ow] != n.shape[1:3]:
@@ -1060,7 +1226,7 @@ class Emitter:
             O = w.shape[0]
             bias = np.zeros(O) if bias is None else np.broadcast_to(bias, (O,)).astype(np.float64)
             return Pending("conv", x, oh * ow, O, canon(n.shape), w=w.astype(np.float64),
-                           bias=bias, k=k, stride=s, pad=p, h=H, wd=Wd)
+                           bias=bias, k=k, stride=s, pad=p, h=H, wd=Wd, relu_in=relu_in)
         # depthwise: weight (kh, kw, C, M), output channel c M + m
         M = w.shape[3]
         O = C * M
@@ -1262,6 +1428,10 @@ class Emitter:
             else:
                 x.relu6 = True
             return x
+        if hi >= BIG and self.single_use(n.name):
+            users = [m for m in self.nodes if n.name in m.ins]
+            if len(users) == 1 and users[0].op == "conv2d" and users[0].ins[0] == n.name:
+                return ReluIn(self.act(x))
         x = self.act(x)
         return Act(self.g.unary(x.t, 0 if hi >= BIG else UN_RELU6), x.imap)
 
@@ -1415,8 +1585,6 @@ def compile_tosa(text, out_dir, verbose=True):
     inputs, nodes, consts, outputs = read_tosa(text)
     if len(inputs) != 1:
         raise Unsupported(f"the model has {len(inputs)} inputs; one image is supported")
-    if len(outputs) != 1:
-        raise Unsupported(f"the model has {len(outputs)} outputs; one is supported")
     nodes = fold_constants(nodes, consts)
     rz = Raiser(nodes, consts)
     rz.input_shapes = {nm: s for nm, s in inputs}
@@ -1424,7 +1592,7 @@ def compile_tosa(text, out_dir, verbose=True):
 
     # uses, counted over the nodes the output needs
     prod = {n.name: n for n in nodes}
-    live, stack = set(), [outputs[0]]
+    live, stack = set(), list(outputs)
     while stack:
         v = stack.pop()
         if v in live or v not in prod:
@@ -1436,7 +1604,8 @@ def compile_tosa(text, out_dir, verbose=True):
         if n.name in live:
             for i in set(n.ins):
                 uses[i] = uses.get(i, 0) + 1
-    uses[outputs[0]] = uses.get(outputs[0], 0) + 1
+    for o in outputs:
+        uses[o] = uses.get(o, 0) + 1
 
     em = Emitter(nodes, consts, inputs, outputs, uses)
     in_name, in_shape = inputs[0]
@@ -1447,10 +1616,27 @@ def compile_tosa(text, out_dir, verbose=True):
     # the image is stored channel-last (S S rows x 3): NCHW logical
     em.vals[in_name] = Act(img, canon([1, size, size, 3]).transpose(0, 3, 1, 2))
 
-    out = em.act(outputs[0])
-    shp = out.shape
-    c = shp[-1] if shp else 1
-    out = em.as_rows(out, c)
+    # the live nodes in program order (TOSA's order is topological): each
+    # input then exists already, so the recursion in val() stays shallow
+    for n in nodes:
+        if n.name in live and n.name not in em.vals and n.name not in consts:
+            em.val(n.name)
+    if len(outputs) == 1:
+        out = em.act(outputs[0])
+        shp = out.shape
+        c = shp[-1] if shp else 1
+        if not np.array_equal(out.imap.ravel(), np.arange(out.t.n * out.t.c)):
+            out = em.as_rows(out, c)
+        # else: the storage is already in the output's order; the runner
+        # reads the values as one vector, so the row length does not matter
+    else:
+        # several outputs: each flattened, joined in order as one column
+        out = None
+        for o in outputs:
+            a = em.act(o, dense=False)
+            a = em.as_rows(Act(a.t, a.imap.reshape(-1, 1)), 1)
+            out = a if out is None else Act(em.g.concat(out.t, a.t, 0), None)
+        shp = [out.t.n]
     em.g.output = out.t
 
     out_dir = Path(out_dir)
@@ -1481,10 +1667,17 @@ def compile_model(model, size, out_dir, verbose=True):
 def main():
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("mlir", help="TOSA MLIR text file")
+    ap.add_argument("model", help="TOSA MLIR text file, or an ONNX file")
     ap.add_argument("out_dir")
+    ap.add_argument("--size", type=int, help="ONNX: input size S (1 x 3 x S x S)")
     args = ap.parse_args()
-    compile_tosa(Path(args.mlir).read_text(), args.out_dir)
+    if args.model.endswith(".onnx"):
+        text = onnx_to_tosa(args.model, args.size)
+        Path(args.out_dir).mkdir(parents=True, exist_ok=True)
+        (Path(args.out_dir) / "model.tosa.mlir").write_text(text)
+    else:
+        text = Path(args.model).read_text()
+    compile_tosa(text, args.out_dir)
 
 
 if __name__ == "__main__":

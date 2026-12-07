@@ -1,0 +1,127 @@
+<mxfile host="65bd71144e">
+    <diagram name="GEMM architecture" id="gemm_architecture">
+        <mxGraphModel dx="1746" dy="760" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1100" pageHeight="750" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="box" parent="1" style="swimlane;html=1;startSize=30;fillColor=#F5F5F5;fontSize=14;container=0;" value="GEMM accelerator" vertex="1">
+                    <mxGeometry height="640" width="950" x="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="ext" parent="box" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=12;" value="Extra units: layer normalisation, interpolation, vector add" vertex="1">
+                    <mxGeometry height="70" width="200" x="50" y="560" as="geometry"/>
+                </mxCell>
+                <mxCell id="dr" parent="box" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=12;" value="Drain: 32-bit sums, largest and smallest value of each row" vertex="1">
+                    <mxGeometry height="70" width="200" x="740" y="450" as="geometry"/>
+                </mxCell>
+                <mxCell id="cpu" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#DAE8FC;strokeColor=#6C8EBF;fontSize=12;" value="Processor (through the crossbar)" vertex="1">
+                    <mxGeometry height="70" width="180" x="-170" y="50" as="geometry"/>
+                </mxCell>
+                <mxCell id="mem" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F8CECC;strokeColor=#B85450;fontSize=12;" value="External memory (DDR3, through the crossbar)" vertex="1">
+                    <mxGeometry height="70" width="180" x="-170" y="170" as="geometry"/>
+                </mxCell>
+                <mxCell id="a1" edge="1" parent="1" source="cpu" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=11;" target="reg" value="register reads and writes">
+                    <mxGeometry relative="1" x="-0.2" as="geometry">
+                        <mxPoint as="offset"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="a2" edge="1" parent="1" source="reg" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;startArrow=block;fontSize=11;" target="fsm" value="settings, start / status">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="a4" edge="1" parent="1" source="mem" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;startArrow=block;fontSize=11;" target="port" value="reads and writes">
+                    <mxGeometry relative="1" as="geometry">
+                        <mxPoint as="offset"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="a5" edge="1" parent="1" source="rd" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;startArrow=block;fontSize=11;" target="port" value="requests / data">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="a12" edge="1" parent="1" source="cr" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=11;" target="rq" value="sums">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="a15" edge="1" parent="1" source="tile" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=11;exitX=0;exitY=0.75;exitDx=0;exitDy=0;entryX=1;entryY=0.25;entryDx=0;entryDy=0;" target="rq" value="tile data">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="490" y="352.5"/>
+                            <mxPoint x="490" y="467.5"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="a16" edge="1" parent="1" source="ext" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=11;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" target="wq" value="results">
+                    <mxGeometry relative="1" x="0.0938" as="geometry">
+                        <mxPoint as="offset"/>
+                        <Array as="points">
+                            <mxPoint x="170" y="595"/>
+                            <mxPoint x="170" y="335"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="reg" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFE6CC;strokeColor=#D79B00;fontSize=12;" value="Register interface: settings, control, status and debug registers" vertex="1">
+                    <mxGeometry height="70" width="200" x="200" y="50" as="geometry"/>
+                </mxCell>
+                <mxCell id="port" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E1D5E7;strokeColor=#9673A6;fontSize=12;" value="Bus master port: one request at a time" vertex="1">
+                    <mxGeometry height="70" width="200" x="200" y="170" as="geometry"/>
+                </mxCell>
+                <mxCell id="wq" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E1D5E7;strokeColor=#9673A6;fontSize=12;" value="Write queue: results waiting for the bus" vertex="1">
+                    <mxGeometry height="70" width="200" x="200" y="300" as="geometry"/>
+                </mxCell>
+                <mxCell id="a17" edge="1" parent="1" source="wq" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=11;" target="port" value="writes">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="rq" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=12;" value="Requantisation unit: scale, shift, bias, lookup table, residual add, ReLU" vertex="1">
+                    <mxGeometry height="70" width="200" x="200" y="450" as="geometry"/>
+                </mxCell>
+                <mxCell id="a14" edge="1" parent="1" source="rq" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=11;" target="wq" value="16-bit activations">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="a13" edge="1" parent="1" source="dr" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=11;exitX=0.25;exitY=0;exitDx=0;exitDy=0;entryX=0.75;entryY=1;entryDx=0;entryDy=0;" target="wq" value="sums to memory">
+                    <mxGeometry relative="1" x="-0.0152" as="geometry">
+                        <mxPoint as="offset"/>
+                        <Array as="points">
+                            <mxPoint x="940" y="410"/>
+                            <mxPoint x="350" y="410"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="mac" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=12;" value="Multiplier array: 128 multiply and add units, each weight goes to all units" vertex="1">
+                    <mxGeometry height="70" width="200" x="890" y="300" as="geometry"/>
+                </mxCell>
+                <mxCell id="gat" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E1D5E7;strokeColor=#9673A6;fontSize=12;" value="Gather walker: pixel addresses for convolutions, zeros at the image edges" vertex="1">
+                    <mxGeometry height="70" width="200" x="890" y="170" as="geometry"/>
+                </mxCell>
+                <mxCell id="a10" edge="1" parent="1" source="mac" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=11;" target="dr" value="sums">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="tile" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=12;" value="Activation tile memory: 128 block RAMs, one per row" vertex="1">
+                    <mxGeometry height="70" width="200" x="540" y="300" as="geometry"/>
+                </mxCell>
+                <mxCell id="a9" edge="1" parent="1" source="tile" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=11;" target="mac" value="one value per row">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="rd" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E1D5E7;strokeColor=#9673A6;fontSize=12;" value="Read engine: up to 8 open reads, reorder buffer, resend of lost reads" vertex="1">
+                    <mxGeometry height="70" width="200" x="540" y="170" as="geometry"/>
+                </mxCell>
+                <mxCell id="a6" edge="1" parent="1" source="gat" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=11;" target="rd" value="addresses">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="a7" edge="1" parent="1" source="rd" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=11;" target="tile" value="activations">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="a8" edge="1" parent="1" source="rd" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=11;exitX=0.85;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="mac" value="weights">
+                    <mxGeometry relative="1" x="-0.2187" as="geometry"/>
+                </mxCell>
+                <mxCell id="fsm" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFE6CC;strokeColor=#D79B00;fontSize=12;" value="Control state machine: copies the settings at the start, runs the phases, sets the flags" vertex="1">
+                    <mxGeometry height="70" width="200" x="540" y="50" as="geometry"/>
+                </mxCell>
+                <mxCell id="a3" edge="1" parent="1" source="fsm" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;dashed=1;fontSize=11;" target="rd" value="control">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="cr" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=12;" value="On-chip result memory (optional mode)" vertex="1">
+                    <mxGeometry height="70" width="200" x="540" y="450" as="geometry"/>
+                </mxCell>
+                <mxCell id="a11" edge="1" parent="1" source="dr" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=11;" target="cr" value="sums">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+</mxfile>

@@ -29,6 +29,10 @@ static uint32_t regs[NREGS];
 /* the latched job */
 static struct {
     int      busy, requant, gather, add, relu, lut, lut_load, a16, w16, ostats, onchip, osums, grelu;
+    int      dw;          /* CTRL.dw: depthwise, row m meets channel m only */
+    int      pmax;        /* CTRL.pmax: vadd and hlerp take the maximum */
+    int      clamp;       /* RQ_CLAMP bit 16: min(out, clamp_hi) after the ReLU */
+    int32_t  clamp_hi;
     int      lutint, wsh, lerp, ln, lnb, rng, rngl, dpar, msums, nparam, sat16, hlerp, vadd;
     uint32_t dp_fk, dp_gb, dp_sh, dp_m0, rng_beta_m, rng_beta_sh;
     uint32_t ln_zs, ln_fm, ln_invm, ln_sh;
@@ -92,7 +96,8 @@ static int32_t a_elem_mem(uint32_t t, uint32_t kk)
     int32_t ix = (int32_t)(ox * st) + kx - (int32_t)pad;
     if (iy < 0 || iy >= (int32_t)h || ix < 0 || ix >= (int32_t)w)
         return 0;
-    int32_t v = ((const int16_t *)ptr(job.g_addr))[((uint32_t)iy * w + (uint32_t)ix) * C + c];
+    const uint32_t pitch = (R(G_PITCH) & 0xffffu) ? (R(G_PITCH) & 0xffffu) : C;   /* G_PITCH */
+    int32_t v = ((const int16_t *)ptr(job.g_addr))[((uint32_t)iy * w + (uint32_t)ix) * pitch + c];
     return (job.grelu && v < 0) ? 0 : v;          /* CTRL.grelu */
 }
 
@@ -116,10 +121,21 @@ static void gemm_row(uint32_t m)
     int32_t *cr = job.onchip ? cr_ram + job.c_addr + m * job.c_stride
                              : (int32_t *)ptr(job.c_addr + m * job.c_stride);
     int32_t mx = 0, mn = 0;
+    /* CTRL.dw: weight row m is (w_j, 0) int8 pairs, the tap count rounded
+     * up to even; the extra tap and every second byte must be zero */
+    const uint32_t C = job.g_chan & 0xffffu, taps = (job.g_conv >> 20) & 255u;
+    if (job.dw)
+        for (uint32_t j = 0; j < taps + (taps & 1u); j++)
+            if (wr[2 * j + 1] || (j >= taps && wr[2 * j]))
+                fail("dw: weight row not in (w, 0) pairs with a zero padding tap");
     for (uint32_t t = 0; t < job.n; t++) {
         int32_t s = 0;
-        for (uint32_t kk = 0; kk < job.k; kk++)
-            s += a_elem(t, kk) * (job.w16 ? ((int32_t)wr16[kk] >> job.wsh) : (int32_t)wr[kk]);
+        if (job.dw)
+            for (uint32_t j = 0; j < taps; j++)
+                s += a_elem(t, j * C + m) * (int32_t)wr[2 * j];
+        else
+            for (uint32_t kk = 0; kk < job.k; kk++)
+                s += a_elem(t, kk) * (job.w16 ? ((int32_t)wr16[kk] >> job.wsh) : (int32_t)wr[kk]);
         cr[t] = s;
         if (t == 0 || s > mx) mx = s;
         if (t == 0 || s < mn) mn = s;
@@ -195,6 +211,7 @@ static void requant_all(void)
                 r = v > 8191 ? 8191 : v < -8191 ? -8191 : v;
             }
             if (job.relu && r < 0) r = 0;
+            if (job.clamp && r > job.clamp_hi) r = job.clamp_hi;
             if (job.lut && job.lutint) {
                 /* CTRL.lutint: word i = {L[i+1], L[i]} of the first 256 */
                 const uint32_t u = (uint32_t)(r + 8192);
@@ -254,6 +271,8 @@ static void latch(void)
     job.gather   = ((ctrl >> 2) & 1u) && !job.requant && !job.ln;
     job.add      = ((ctrl >> 3) & 1u) && job.requant;
     job.relu     = ((ctrl >> 4) & 1u) && job.requant;
+    job.clamp    = ((R(RQ_CLAMP) >> 16) & 1u) && job.requant;
+    job.clamp_hi = (int16_t)(R(RQ_CLAMP) & 0xffffu);
     job.lut      = ((ctrl >> 5) & 1u) && job.requant;
     job.lut_load = ((ctrl >> 6) & 1u) && job.requant;
     job.lut_addr = R(LUT_ADDR);
@@ -263,8 +282,12 @@ static void latch(void)
     job.onchip   = (ctrl >> 10) & 1u;
     job.osums    = ((ctrl >> 12) & 1u) && job.ostats;
     job.grelu    = ((ctrl >> 13) & 1u) && job.gather;
+    job.dw       = ((ctrl >> 30) & 1u) && job.gather;
+    if (((ctrl >> 30) & 1u) && !job.gather) fail("CTRL.dw without CTRL.gather");
+    if (job.pmax && !job.vadd && !job.hlerp) fail("CTRL.pmax without CTRL.vadd or CTRL.hlerp");
     job.lerp     = ((ctrl >> 19) & 1u) && !job.requant && !job.gather && !job.ln;
     job.vadd     = ((ctrl >> 29) & 1u) && job.lerp;
+    job.pmax     = (ctrl >> 31) & 1u;
     job.wsh      = job.w16 ? (int)((ctrl >> 14) & 15u) : 0;
     job.lutint   = ((ctrl >> 18) & 1u) && job.lut;
     if (((ctrl >> 13) & 1u) && !job.gather) fail("CTRL.grelu without CTRL.gather");
@@ -364,6 +387,8 @@ static void latch(void)
         if (job.gather && job.k != ((job.g_conv >> 20) & 255u) * (job.g_chan & 0xffffu))
             fail("gather: K_LEN != kernel positions * C");
         if (job.gather && (job.g_chan & 1u)) fail("gather: C odd");
+        if (job.dw && (job.w16 || job.m > (job.g_chan & 0xffffu)))
+            fail("dw: CTRL.w16, or M_LEN over C");
     }
     /* with CTRL.onchip A_ADDR (requant) or C_ADDR (GEMM) count words */
     if (((job.onchip && job.requant ? 0u : job.a_addr) | job.w_addr
@@ -465,7 +490,7 @@ static void step(void)
             int16_t *o = (int16_t *)ptr(job.c_addr + j * job.c_stride);
             for (uint32_t c = 0; c < job.k; c++) {
                 const int32_t a = a_elem(x0, c), b = a_elem(x1, c);
-                o[c] = (int16_t)(a + (((b - a) * w) >> 8));
+                o[c] = (int16_t)(job.pmax ? (a > b ? a : b) : a + (((b - a) * w) >> 8));
             }
         }
         job.writes = job.m * job.k / 2u;
@@ -483,8 +508,9 @@ static void step(void)
         int16_t *o = (int16_t *)ptr(job.c_addr);
         int32_t amax = 0;
         for (uint32_t e = 0; e < job.k; e++) {
-            int64_t v = (int64_t)(int32_t)apply_mult(a_elem(0, e), job.add_mx, (int)(job.add_shift & 63u))
-                      + (int64_t)(int32_t)apply_mult(a_elem(1, e), job.add_mh, (int)((job.add_shift >> 8) & 63u));
+            const int64_t va = (int32_t)apply_mult(a_elem(0, e), job.add_mx, (int)(job.add_shift & 63u));
+            const int64_t vb = (int32_t)apply_mult(a_elem(1, e), job.add_mh, (int)((job.add_shift >> 8) & 63u));
+            int64_t v = job.pmax ? (va > vb ? va : vb) : va + vb;
             v = v > 8191 ? 8191 : v < -8191 ? -8191 : v;
             o[e] = (int16_t)v;
             if ((v < 0 ? -v : v) > amax) amax = (int32_t)(v < 0 ? -v : v);

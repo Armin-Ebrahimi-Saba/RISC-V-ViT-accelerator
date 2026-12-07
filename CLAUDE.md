@@ -72,3 +72,19 @@ Do not mention yourself as contributor.
 # Output
 
 Depth images produced by the FPGA and pytorch side-by-side.
+
+# Behavioural 
+
+I am not a native english speaker.
+Use very simple words to explain.
+Do not use expressions or statements that are vague.
+Do not say anything that is unnecessary.
+Be succinct as much as possible.
+Do not use emotional or colloquial words.
+Be factual.
+Do not use too many dashes.
+Do not write too long sentences and break them down into smaller ones.
+Do not use complex grammars.
+Do not use dashed sentences.
+It should sound like a textbook not a conversation with my friend.
+Do not write one or two word sentences or statements.

@@ -75,6 +75,9 @@ void dav2_selftest_report(void);
  * hex text through the console took ~30 s per frame -- a third of the
  * inference time -- which is why the hex dump is gone. */
 #define RESULT_ADDR 0x81F10000u
+/* camera mode: the capture before scaling up, the depth map after scaling
+ * down; in the result region, after the largest output (128 kB) */
+#define CAM_TMP_ADDR 0x81F80000u
 
 /* Handshake flag, polled by main() and written over JTAG by the host loader.
  * Must live in BRAM -- see the comment at its use below. */
@@ -89,6 +92,9 @@ volatile uint32_t dav2_go;
 #define DAV2_CPU_ONLY 0
 #endif
 volatile uint32_t dav2_cpu_only;
+/* Camera mode with face detection (a YuNet graph): the score threshold in
+ * percent, written by the host (dav2_run_fpga.py --faces); 0 = depth map. */
+volatile uint32_t dav2_cam_faces;
 
 /* 64-bit cycle count.
  *
@@ -246,7 +252,29 @@ static void run_model(const dav2_cfg_t *cfg, int16_t *depth, dav2_xf_t *depth_sc
     }
 }
 
-static void camera_loop(const dav2_cfg_t *cfg, int16_t *image, int16_t *depth)
+/* A model whose input is larger than the capture (a graph such as MiDaS,
+ * 256 x 256): the capture n x n x 3 scaled up by nearest neighbour */
+static void cam_upscale(const int16_t *src, int n, int16_t *dst, int size)
+{
+    for (int y = 0; y < size; y++) {
+        const int16_t *row = src + (size_t)(y * n / size) * n * 3;
+        int16_t *o = dst + (size_t)y * size * 3;
+        for (int x = 0; x < size; x++) {
+            const int16_t *p = row + (size_t)(x * n / size) * 3;
+            o[3 * x] = p[0]; o[3 * x + 1] = p[1]; o[3 * x + 2] = p[2];
+        }
+    }
+}
+
+/* ... and its size x size depth map scaled down to the n x n panel */
+static void cam_downscale(const int16_t *src, int size, int16_t *dst, int n)
+{
+    for (int y = 0; y < n; y++)
+        for (int x = 0; x < n; x++)
+            dst[y * n + x] = src[(size_t)(y * size / n) * size + (size_t)(x * size / n)];
+}
+
+static void camera_loop(const dav2_cfg_t *cfg, int in_size, int16_t *image, int16_t *depth)
 {
     printf("camera mode\n");
     cam_report();
@@ -259,20 +287,38 @@ static void camera_loop(const dav2_cfg_t *cfg, int16_t *image, int16_t *depth)
             dav2_arena_release(mark);
         uint32_t scale_bits;
         uint64_t t0 = cycles64();
-        while (cam_grab(image, &scale_bits, cfg->size, 200u) != 0) {
+        const int faces = dav2_cam_faces != 0;
+        /* a depth graph with a larger input: capture into a buffer after the
+         * image, then scale up (the result region holds both buffers) */
+        const int up = !faces && dav2_graph_loaded() && in_size > cfg->size;
+        int16_t *cap = up ? (int16_t *)CAM_TMP_ADDR : image;
+        while ((faces ? cam_grab_bgr(image, &scale_bits, in_size, 200u)
+                      : cam_grab(cap, &scale_bits, cfg->size, 200u)) != 0) {
             printf("frame %u: no camera picture\n", frame);
             cam_report();
             uint64_t tw = cycles64();
             while (cycles64() - tw < 50000000ull)   /* 1 s */
                 ;
         }
+        if (up)
+            cam_upscale(cap, cfg->size, image, in_size);
         uint64_t t1 = cycles64();
         dav2_set_image(image, scale_bits);
         dav2_accel_force_cpu(dav2_cpu_only != 0);
         dav2_xf_t depth_scale;
         run_model(cfg, depth, &depth_scale);
         uint64_t t2 = cycles64();
-        cam_show(depth, cfg->size);
+        if (faces) {
+            const int nf = cam_show_faces(depth, depth_scale.m, depth_scale.sh, in_size,
+                                          (int)dav2_cam_faces);
+            printf("frame %u: %d faces\n", frame, nf);
+        } else if (up) {
+            int16_t *small = (int16_t *)CAM_TMP_ADDR;
+            cam_downscale(depth, in_size, small, cfg->size);
+            cam_show(small, cfg->size);
+        } else {
+            cam_show(depth, cfg->size);
+        }
         uint64_t t3 = cycles64();
         if (frame == 0)
             mark = dav2_arena_mark();
@@ -335,6 +381,7 @@ int main(void)
      * seen immediately. The host finds this variable by symbol name. */
     dav2_go = 0;
     dav2_cpu_only = DAV2_CPU_ONLY;
+    dav2_cam_faces = 0;
     printf("DAV2_WAITING_FOR_WEIGHTS\n");
     /* Wait for the host to say the weights are complete.
      *
@@ -531,7 +578,7 @@ int main(void)
         while (dav2_go != GO_FRAME && dav2_go != GO_CAMERA)
             ;
         if (dav2_go == GO_CAMERA)
-            camera_loop(&cfg, (int16_t *)IMAGE_ADDR, depth);
+            camera_loop(&cfg, in_size, (int16_t *)IMAGE_ADDR, depth);
 
         dav2_set_image(image, *image_scale);
         printf("frame %u: image scale bits %08x\n", frame, (unsigned)*image_scale);

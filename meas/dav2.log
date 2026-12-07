@@ -1,0 +1,155 @@
+loading /home/armin/Public/rvlab/build/sw_project/build/sw.elf ...
+program started
+
+=== Depth-Anything V2 Small on CV32E40P ===
+input 126x126, 81 patches, 82 tokens
+DAV2_SELFTEST c1bf94c1
+GEMM accelerator: 128 rows/pass, K<=2048
+  13 jobs (11 overlapped with CPU work), 12 kcycles, 7 kbeats (1.7 cycles/beat), 0 lost-response retries
+  beats: 0 k weights, 4 k A/acc in, 2 k results out, 0 k params, 0 k unattributed
+GEMM accelerator: self-test ok (130x64x6)
+GEMM accelerator: gather self-test ok (5x4x8, 3x3 pad 1)
+GEMM accelerator: tap-reuse self-test ok
+GEMM accelerator: gather-ReLU self-test ok
+GEMM accelerator: depthwise self-test ok (6x5x8, 3x3 pad 1)
+GEMM accelerator: gather-pitch self-test ok
+GEMM accelerator: add/ReLU self-test ok
+GEMM accelerator: lookup-table self-test ok
+GEMM accelerator: interpolating-table self-test ok
+GEMM accelerator: int16-input self-test ok
+GEMM accelerator: int16-weight self-test ok
+GEMM accelerator: weight-shift self-test ok
+GEMM accelerator: row-statistics self-test ok
+GEMM accelerator: row-sums self-test ok
+GEMM accelerator: LERP self-test ok
+GEMM accelerator: result-RAM self-test ok
+GEMM accelerator: attention result-RAM self-test ok
+GEMM accelerator: transposition self-test ok
+GEMM accelerator: LayerNorm self-test ok
+GEMM accelerator: range self-test ok
+GEMM accelerator: softmax self-test ok
+GEMM accelerator: HLERP self-test ok
+GEMM accelerator: VADD self-test ok
+GEMM accelerator: max-pooling self-test ok (5x6x8)
+GEMM accelerator: ReLU6 (RQ_CLAMP) self-test ok
+DDR3 calibration completed.
+microbench (cycles per iteration, 65536 iterations each):
+  alu (3 ops + loop)    9.0
+  32 alu ops unrolled   53.0 cycles, 50 instructions retired per iteration
+  mulh + add + loop     12.0
+  lw from BRAM          11.0
+  lw from DDR3, seq     7.1
+  lw from DDR3, stride  8.4
+  sw to DDR3, seq       9.2
+  lh + sh on BRAM       15.0
+DDR3 ready.
+DAV2_WAITING_FOR_WEIGHTS
+loading 25.14 MB of weights to 0x80000000 in 2 MB chunks ...
+    2.10/25.14 MB  0.365 MB/s  elapsed 0.1 min  eta 1.1 min
+    4.19/25.14 MB  0.364 MB/s  elapsed 0.2 min  eta 1.0 min
+    6.29/25.14 MB  0.368 MB/s  elapsed 0.3 min  eta 0.9 min
+    8.39/25.14 MB  0.368 MB/s  elapsed 0.4 min  eta 0.8 min
+   10.49/25.14 MB  0.368 MB/s  elapsed 0.5 min  eta 0.7 min
+   12.58/25.14 MB  0.369 MB/s  elapsed 0.6 min  eta 0.6 min
+   14.68/25.14 MB  0.370 MB/s  elapsed 0.7 min  eta 0.5 min
+   16.78/25.14 MB  0.369 MB/s  elapsed 0.8 min  eta 0.4 min
+   18.87/25.14 MB  0.369 MB/s  elapsed 0.9 min  eta 0.3 min
+   20.97/25.14 MB  0.369 MB/s  elapsed 0.9 min  eta 0.2 min
+   23.07/25.14 MB  0.369 MB/s  elapsed 1.0 min  eta 0.1 min
+   25.14/25.14 MB  0.370 MB/s  elapsed 1.1 min  eta 0.0 min
+weights loaded in 1.1 min (0.370 MB/s)
+blob header verified in DDR3 (295 tensors)
+handshake flag at 0x0002b5b8 (BRAM)
+weights present (25137352 bytes expected)
+graph: none, the fixed engine runs the model
+DAV2_READY
+weights accepted; device is serving frames
+
+=== frame 0: demo ===
+  image sent in 0.26 s
+frame 0: image scale bits 39a5a243
+  [patch embedding] t=3428737 kcycles
+  [block 1/12] t=3438163 kcycles
+  [block 2/12] t=3441226 kcycles
+  [block 3/12] t=3444309 kcycles
+  [block 4/12] t=3447424 kcycles
+  [block 5/12] t=3450594 kcycles
+  [block 6/12] t=3453686 kcycles
+  [block 7/12] t=3456834 kcycles
+  [block 8/12] t=3460023 kcycles
+  [block 9/12] t=3463096 kcycles
+  [block 10/12] t=3466241 kcycles
+  [block 11/12] t=3469422 kcycles
+  [block 12/12] t=3472519 kcycles
+  [dpt head: projections] t=3476259 kcycles
+  [dpt head: fusion] t=3479973 kcycles
+  WRITE SHORTFALL job 930: nt=81 M=64 owed=5312 issued=128 acked=128
+  [dpt head: output convolutions] t=3488730 kcycles
+  [done] t=3500095 kcycles
+profile: 71361 kcycles per frame
+  gemm (accelerator)       27013 kcycles   37.8 %
+  gemm (cpu)                   0 kcycles    0.0 %
+  requantise               19955 kcycles   27.9 %
+  attention                 6287 kcycles    8.8 %
+  layernorm                 6218 kcycles    8.7 %
+  gelu                      1688 kcycles    2.3 %
+  add/relu                   212 kcycles    0.2 %
+  im2col                       0 kcycles    0.0 %
+  interpolate                329 kcycles    0.4 %
+  other                     9656 kcycles   13.5 %
+detail:
+  ln stats                  2225 kcycles
+  ln gamma/beta             1030 kcycles
+  ln requant                 601 kcycles
+  rq range                   823 kcycles
+  rq params                   48 kcycles
+  att prep q,k              1067 kcycles
+  att prep v                 983 kcycles
+  att softmax               1096 kcycles
+  att normalise              903 kcycles
+  att wait                  2180 kcycles
+  gelu table                   0 kcycles
+
+inference finished in 71491 kcycles = 1.429 s  (0.6997 FPS)
+arena peak 6777 KB
+GEMM accelerator: 128 rows/pass, K<=2048
+  2378 jobs (1630 overlapped with CPU work), 48662 kcycles, 34880 kbeats (1.3 cycles/beat), 0 lost-response retries
+  beats: 7494 k weights, 16878 k A/acc in, 10263 k results out, 244 k params, 0 k unattributed
+depth map (near = bright), range 0..2009 milli-units
+%##                                                            
+%%#                                                        -===
+%%#                                                            
+%%#.    :.                                                     
+%%%:  .:::                                                     
+%%%:...:::.                                                    
+%%%=...::::                                                .:.-
+%%%#..:::::                                                ====
+%%%#  :---:....::                                          ====
+%%%#:.:----...::-:     ::::                             -======
+%%##-:-----:.:-===. ..::....                           --======
+%###*=-===+++++++=========-=====-                    -=========
+%#####*********+++++++++++=======-             ====:===========
+%########*********+++++++++=======:         ===================
+%#########*********++++++++=======-:::::::-====================
+%###########*******+++++++++======-:--:::================++++++
+%%###########*******++++++++=======------=============+++++++++
+%%###########*******+++++++++======----============++++++++++++
+%#############******+++++++++====================++++++++++++++
+%%############******++++++++++==================+++++++++++++++
+%%%############******+++++++++==================+++++++++++++++
+%%%%###########*******++++++++=================++++++++++++++++
+%%%%%##########*******+++++++++================++++++++++++++++
+%%%%%###########*******+++++++++==============+++++++++++++++++
+%%%%%%%#########*******+++++++++++===========++++++++++++++++++
+%%%%%%%%#########*******+++++++++++++++++++++++++++++++++++++++
+%%%%%%%%%#########**************++++++++++++++*****************
+%%%%%%%%%%##########********************************###########
+%%%%%%%%%%%%#####################************##################
+%%%%%%%%%%%%%%%%###############################################
+@@@@@%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%#############%%##########
+@@@@@@@@@@@@%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+DAV2_RESULT_Q 15876 0x81f10000
+DAV2_RESULT_END
+  result read in 0.39 s
+saved build/dav2/fpga_depth.npy ((126, 126), range 0.0000..2.0093)
+Waiting for openocd to finish...

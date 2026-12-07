@@ -1,0 +1,115 @@
+<mxfile host="65bd71144e" scale="5" border="0">
+    <diagram name="GEMM architecture (simple)" id="gemmsimple">
+        <mxGraphModel dx="2436" dy="1572" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1100" pageHeight="950" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="acc" parent="1" style="swimlane;html=1;startSize=30;fillColor=#F5F5F5;fontSize=14;container=0;" value="GEMM accelerator (50 MHz clock)" vertex="1">
+                    <mxGeometry height="750" width="1140" x="20" y="80" as="geometry"/>
+                </mxCell>
+                <mxCell id="gat" parent="acc" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E1D5E7;strokeColor=#9673A6;fontSize=11;align=left;spacingLeft=6;spacingRight=4;" value="Convolution gather unit: builds kernel patches from an int16 image, zero padding at the edges, optional ReLU on the input, depthwise mode" vertex="1">
+                    <mxGeometry height="110" width="240" x="40" y="190" as="geometry"/>
+                </mxCell>
+                <mxCell id="ctrl" parent="acc" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFE6CC;strokeColor=#D79B00;fontSize=11;align=left;spacingLeft=6;spacingRight=4;" value="Control: 32-bit settings, control and status registers; job state machine (one job at a time)" vertex="1">
+                    <mxGeometry height="90" width="240" x="40" y="50" as="geometry"/>
+                </mxCell>
+                <mxCell id="mif" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E1D5E7;strokeColor=#9673A6;fontSize=11;align=left;spacingLeft=6;spacingRight=4;" value="Memory interface: 32-bit bus, up to 8 open reads, 8-entry reorder buffer, write queue" vertex="1">
+                    <mxGeometry height="90" width="240" x="415" y="130" as="geometry"/>
+                </mxCell>
+                <mxCell id="tile" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#DAE8FC;strokeColor=#6C8EBF;fontSize=11;align=left;spacingLeft=6;spacingRight=4;" value="Activation tile memory: 128 BRAM36 (one per row), each 1024 × 32 bit, 512 KB in total, up to 2048 int16 values per row" vertex="1">
+                    <mxGeometry height="100" width="240" x="415" y="270" as="geometry"/>
+                </mxCell>
+                <mxCell id="mac" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=11;align=left;spacingLeft=6;spacingRight=4;fontStyle=0;" value="Matrix multiply array (also runs convolutions): 128 lanes × 2 multipliers = 256 DSP48 slices; int16 activation × int8 or int16 weight; 128 int32 accumulators; 256 multiply-adds per cycle" vertex="1">
+                    <mxGeometry height="120" width="240" x="415" y="420" as="geometry"/>
+                </mxCell>
+                <mxCell id="dr" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=11;align=left;spacingLeft=6;spacingRight=4;" value="Drain and row statistics: 128 int32 shadow registers; largest and smallest int32 value of each row" vertex="1">
+                    <mxGeometry height="90" width="240" x="415" y="590" as="geometry"/>
+                </mxCell>
+                <mxCell id="cr" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#DAE8FC;strokeColor=#6C8EBF;fontSize=11;align=left;spacingLeft=6;spacingRight=4;" value="Result memory (optional mode): 128 BRAM36, 131072 × 32 bit = 512 KB of int32 sums" vertex="1">
+                    <mxGeometry height="90" width="240" x="415" y="720" as="geometry"/>
+                </mxCell>
+                <mxCell id="p1" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="ctrl" value="Register port: TL-UL device, 32-bit (from the processor)">
+                    <mxGeometry relative="1" x="-0.8" y="15" as="geometry">
+                        <mxPoint as="offset"/>
+                        <mxPoint x="-140" y="175" as="sourcePoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="p2" edge="1" parent="1" source="mif" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;startArrow=block;exitX=0.5;exitY=0;exitDx=0;exitDy=0;" value="Memory port: TL-UL host, 32-bit (to DDR3 through the crossbar)">
+                    <mxGeometry relative="1" x="0.2727" y="-5" as="geometry">
+                        <mxPoint as="offset"/>
+                        <mxPoint x="535" y="20" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e1" edge="1" parent="1" source="ctrl" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;dashed=1;" target="mif" value="job settings">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e2" edge="1" parent="1" source="gat" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;exitX=1;exitY=0.3;exitDx=0;exitDy=0;entryX=0;entryY=0.8;entryDx=0;entryDy=0;" target="mif" value="pixel addresses">
+                    <mxGeometry relative="1" x="0.0231" y="38" as="geometry">
+                        <mxPoint as="offset"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e3" edge="1" parent="1" source="mif" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="tile" value="activations (int16)">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e4" edge="1" parent="1" source="mif" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;exitX=1;exitY=0.8;exitDx=0;exitDy=0;entryX=1;entryY=0.3;entryDx=0;entryDy=0;" target="mac" value="weights (int8 or int16)">
+                    <mxGeometry relative="1" x="-0.2847" y="55" as="geometry">
+                        <mxPoint as="offset"/>
+                        <Array as="points">
+                            <mxPoint x="680" y="202"/>
+                            <mxPoint x="680" y="456"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e5" edge="1" parent="1" source="tile" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="mac" value="2 × int16 per row per cycle">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e6" edge="1" parent="1" source="mac" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="dr" value="128 × int32 sums">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e7" edge="1" parent="1" source="dr" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="cr" value="int32">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e8" edge="1" parent="1" source="dr" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.95;entryDx=0;entryDy=0;" target="mif" value="int32 sums, row max and min">
+                    <mxGeometry relative="1" x="-0.0628" y="70" as="geometry">
+                        <mxPoint as="offset"/>
+                        <Array as="points">
+                            <mxPoint x="390" y="635"/>
+                            <mxPoint x="390" y="215.5"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e9" edge="1" parent="1" source="tile" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;exitX=1;exitY=0.7;exitDx=0;exitDy=0;" value="int32 or int16 input">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="870" y="340"/>
+                        </Array>
+                        <mxPoint x="870" y="340" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e10" edge="1" parent="1" source="cr" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;exitX=1;exitY=0.5;exitDx=0;exitDy=0;" value="int32">
+                    <mxGeometry relative="1" as="geometry">
+                        <mxPoint x="870" y="765" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="e11" edge="1" parent="1" source="grp" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=1;entryY=0.4;entryDx=0;entryDy=0;" target="mif" value="int16 outputs">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="grp" parent="1" style="swimlane;html=1;startSize=26;fillColor=#FFF8E8;strokeColor=#D6B656;fontSize=12;container=0;" value="Element-wise units (int16 output)" vertex="1">
+                    <mxGeometry height="560" width="270" x="870" y="250" as="geometry"/>
+                </mxCell>
+                <mxCell id="rq" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=11;align=left;spacingLeft=6;spacingRight=4;" value="Requantisation and activation unit: int32 or int16 input; per-row multiply, shift and bias; residual add; ReLU and ReLU6; 13-stage pipeline, 2 outputs per cycle" vertex="1">
+                    <mxGeometry height="120" width="240" x="885" y="290" as="geometry"/>
+                </mxCell>
+                <mxCell id="lut" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#DAE8FC;strokeColor=#6C8EBF;fontSize=11;align=left;spacingLeft=6;spacingRight=4;" value="GELU lookup table: 8192 × 32 bit = 32 KB (8 BRAM36), 16384 int16 entries. Parameter memory: 1024 rows of multiplier (int32), shift and bias (int32)" vertex="1">
+                    <mxGeometry height="110" width="240" x="885" y="425" as="geometry"/>
+                </mxCell>
+                <mxCell id="ln" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=11;align=left;spacingLeft=6;spacingRight=4;" value="Layer normalisation unit: int16 input; gamma and beta tables of 2048 int32 values each" vertex="1">
+                    <mxGeometry height="100" width="240" x="885" y="555" as="geometry"/>
+                </mxCell>
+                <mxCell id="ip" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=11;align=left;spacingLeft=6;spacingRight=4;" value="Interpolation, vector add and maximum: int16 inputs; the vector add uses 4 DSP48 slices" vertex="1">
+                    <mxGeometry height="110" width="240" x="885" y="675" as="geometry"/>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+</mxfile>

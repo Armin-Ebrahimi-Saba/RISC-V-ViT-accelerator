@@ -42,7 +42,7 @@
 #endif
 
 /* The fast device window is split by address inside student.sv:
- *   0x2000_0000 student_dma, 0x2001_0000 student_gemm. */
+ *   0x2001_0000 student_gemm. */
 #define STUDENT_GEMM0_BASE_ADDR 0x20010000
 #include <reggen/student_gemm.h>
 
@@ -79,6 +79,8 @@
 #define GEMM_ADD_MH   STUDENT_GEMM_ADD_MULT_H(0)
 #define GEMM_ADD_SH   STUDENT_GEMM_ADD_SHIFT(0)
 #define GEMM_LUT_ADDR STUDENT_GEMM_LUT_ADDR(0)
+#define GEMM_RQ_CLAMP STUDENT_GEMM_RQ_CLAMP(0)
+#define GEMM_G_PITCH  STUDENT_GEMM_G_PITCH(0)
 #define GEMM_LN_ZS    STUDENT_GEMM_LN_ZS(0)
 #define GEMM_LN_FM    STUDENT_GEMM_LN_FM(0)
 #define GEMM_LN_INVM  STUDENT_GEMM_LN_INVM(0)
@@ -122,6 +124,8 @@
 #define CTRL_SAT16    0x8000000u
 #define CTRL_HLERP    0x10000000u
 #define CTRL_VADD     0x20000000u
+#define CTRL_DW       0x40000000u
+#define CTRL_PMAX     0x80000000u
 
 #define STATUS_BUSY 0x1u
 #define STATUS_DONE 0x2u
@@ -147,6 +151,11 @@ static uint32_t accel_mcycle(void)
 
 static int      accel_probed;
 static int      accel_gather_ok = 1;   /* cleared if the gather self-test fails */
+static int      accel_dw_ok = 1;       /* cleared if the depthwise self-test fails */
+static int      accel_pmax_ok = 1;     /* cleared if the max-pooling self-test fails */
+static int      accel_pmax_next;       /* the next VADD / HLERP job takes the maximum */
+static int      accel_clamp_ok = 1;    /* cleared if the RQ_CLAMP self-test fails */
+static int      accel_gpitch_ok = 1;   /* cleared if the G_PITCH self-test fails */
 static int      accel_epi_ok = 1;      /* cleared if the add/ReLU self-test fails */
 static int      accel_lut_ok;          /* CAPS bit 24, cleared if its self-test fails */
 static int      accel_a16_ok;          /* CAPS bit 25, cleared if its self-test fails */
@@ -157,6 +166,7 @@ static int      accel_greuse_ok;       /* CAPS bit 29, cleared if its self-test 
 static int      accel_osums_ok;        /* CAPS bit 30, cleared if its self-test fails */
 static int      accel_grelu_ok;        /* CAPS bit 31, cleared if its self-test fails */
 static int      accel_conv_relu;       /* dav2_accel_conv: ReLU on the image (CTRL.grelu) */
+static int      accel_conv_pitch;      /* dav2_accel_conv: G_PITCH, 0 = the image has C channels */
 static int      accel_wsh_ok;          /* CTRL.wsh: found by its self-test (no CAPS bit) */
 static int      accel_lutint_ok;       /* CTRL.lutint: likewise */
 static int      accel_lerp_ok;         /* CTRL.lerp: likewise */
@@ -584,6 +594,8 @@ static int accel_requant_rows(const void *acc, int N, int M, int m0, int mc,
     }
     if (epi && epi->relu)
         ctrl |= CTRL_RELU;
+    if (epi && epi->clamp && (!accel_clamp_ok || epi->clamp_hi < -32768 || epi->clamp_hi > 32767))
+        return 0;
     if (epi && epi->lut) {
         REG32(GEMM_LUT_ADDR) = (uint32_t)(uintptr_t)epi->lut;
         ctrl |= CTRL_LUT | (epi->lut_int ? CTRL_LUTINT : 0u);
@@ -642,7 +654,12 @@ static int accel_requant_rows(const void *acc, int N, int M, int m0, int mc,
         REG32(GEMM_N_ROWS) = (uint32_t)nc;
         if (epi && epi->ostats)
             REG32(GEMM_S_ADDR) = (uint32_t)(uintptr_t)(epi->ostats + (size_t)n0 * os_words);
+        /* RQ_CLAMP is sampled at the start: set it for this job only */
+        if (epi && epi->clamp)
+            REG32(GEMM_RQ_CLAMP) = 0x10000u | ((uint32_t)epi->clamp_hi & 0xffffu);
         REG32(GEMM_CTRL)   = ctrl | (lut_load ? CTRL_LUT_LOAD : 0u);
+        if (epi && epi->clamp)
+            REG32(GEMM_RQ_CLAMP) = 0u;
         lut_load = 0;                       /* the table stays in the block */
         if (accel_maybe_defer(n0 + nc >= N, beats, amax))
             return 2;
@@ -761,6 +778,8 @@ int dav2_accel_conv(const int16_t *img, int h, int w, int C, int k, int stride,
     const int onchip = accel_conv_onchip;
     if (onchip && (!single || !st || !accel_onchip_ok || (long)N * M > DAV2_ACCEL_CR_WORDS))
         return 0;
+    if (accel_conv_pitch && (!accel_gpitch_ok || accel_conv_pitch < C || (accel_conv_pitch & 1)))
+        return 0;
     if (accel_conv_relu && !accel_grelu_ok)
         return 0;
     /* tap reuse (CTRL.greuse): stride 1, all k*k positions in one job */
@@ -780,6 +799,7 @@ int dav2_accel_conv(const int16_t *img, int h, int w, int C, int k, int stride,
     }
 
     REG32(GEMM_G_ADDR)   = (uint32_t)(uintptr_t)img;
+    REG32(GEMM_G_PITCH)  = (uint32_t)accel_conv_pitch;   /* 0: the pixel holds exactly C */
     REG32(GEMM_G_GEOM)   = ((uint32_t)h << 16) | (uint32_t)w;
     REG32(GEMM_G_CHAN)   = ((uint32_t)ow << 16) | (uint32_t)C;
     REG32(GEMM_W_STRIDE) = (uint32_t)K;
@@ -807,6 +827,7 @@ int dav2_accel_conv(const int16_t *img, int h, int w, int C, int k, int stride,
                 dav2_producer_need((iy + 1) * w);
                 /* the producer may have run jobs of its own (LERP) */
                 REG32(GEMM_G_ADDR)   = (uint32_t)(uintptr_t)img;
+                REG32(GEMM_G_PITCH)  = (uint32_t)accel_conv_pitch;   /* 0: the pixel holds exactly C */
                 REG32(GEMM_G_GEOM)   = ((uint32_t)h << 16) | (uint32_t)w;
                 REG32(GEMM_G_CHAN)   = ((uint32_t)ow << 16) | (uint32_t)C;
                 REG32(GEMM_W_STRIDE) = (uint32_t)K;
@@ -1190,7 +1211,7 @@ int dav2_accel_vadd_async(const int16_t *a, const int16_t *b, int16_t *out, int 
     REG32(GEMM_ADD_MX)   = (uint32_t)ma;
     REG32(GEMM_ADD_MH)   = (uint32_t)mb;
     REG32(GEMM_ADD_SH)   = ((uint32_t)sb << 8) | (uint32_t)sa;
-    REG32(GEMM_CTRL)     = CTRL_START | CTRL_LERP | CTRL_VADD;
+    REG32(GEMM_CTRL)     = CTRL_START | CTRL_LERP | CTRL_VADD | (accel_pmax_next ? CTRL_PMAX : 0u);
     accel_defer = 1;
     accel_ba += (unsigned long)n; accel_bc += (unsigned long)n / 2u;
     const int r = accel_maybe_defer(1, (unsigned long)n + (unsigned long)n / 2u, amax) ? 2 : 1;
@@ -1223,7 +1244,7 @@ int dav2_accel_hlerp_async(const int16_t *src, uint32_t src_pitch, int w, int C,
     REG32(GEMM_M_LEN)    = (uint32_t)ow;
     REG32(GEMM_N_ROWS)   = (uint32_t)w;
     REG32(GEMM_S_ADDR)   = 0u;
-    REG32(GEMM_CTRL)     = CTRL_START | CTRL_REQUANT | CTRL_HLERP;
+    REG32(GEMM_CTRL)     = CTRL_START | CTRL_REQUANT | CTRL_HLERP | (accel_pmax_next ? CTRL_PMAX : 0u);
     accel_defer = 1;
     accel_bp += 3ul * (unsigned long)ow;
     accel_ba += (unsigned long)w * C / 2u;
@@ -1234,6 +1255,57 @@ int dav2_accel_hlerp_async(const int16_t *src, uint32_t src_pitch, int w, int C,
     if (r == 1 && !accel_wait_simple("hlerp"))
         return 0;
     return r;
+}
+
+/* 2 x 2 max pooling, stride 2, no padding (CTRL.pmax), NHWC int16: for
+ * each output row a VADD job takes the maximum of input rows 2y and 2y + 1
+ * into tmp, then HLERP jobs take the maximum of pixels 2x and 2x + 1 of tmp.
+ * Returns 1 when done (all jobs collected), 0 when declined. */
+/* tmp: w C int16, tab: CAPS.NROWS / 2 * 3 words, both supplied */
+static int accel_maxpool2_buf(const int16_t *in, int h, int w, int C, int16_t *out,
+                              int16_t *tmp, int32_t *tab)
+{
+    const int oh = h / 2, ow = w / 2, row = w * C;
+    const int vmax = (int)(accel_kmax & ~3u);       /* VADD elements per job */
+    const int hmax = (int)accel_nrows / 2;          /* HLERP output pixels per job */
+    for (int j = 0; j < hmax; j++) {
+        tab[3 * j] = (2 * j) | ((2 * j + 1) << 16);
+        tab[3 * j + 1] = 0;
+        tab[3 * j + 2] = 0;
+    }
+    int32_t amax = 0;
+    int ok = 1;
+    for (int oy = 0; oy < oh && ok; oy++) {
+        const int16_t *r0 = in + (size_t)(2 * oy) * row, *r1 = r0 + row;
+        for (int e = 0; e < row && ok; e += vmax) {
+            const int n = row - e < vmax ? row - e : vmax;
+            accel_pmax_next = 1;
+            ok = dav2_accel_vadd_async(r0 + e, r1 + e, tmp + e, n, 1, 0, 1, 0, &amax) != 0;
+        }
+        for (int x0 = 0; x0 < ow && ok; x0 += hmax) {
+            const int nj = ow - x0 < hmax ? ow - x0 : hmax;
+            accel_pmax_next = 1;
+            ok = dav2_accel_hlerp_async(tmp + (size_t)2 * x0 * C, (uint32_t)C * 2u, 2 * nj, C,
+                                        tab, nj, out + ((size_t)oy * ow + x0) * C,
+                                        (uint32_t)C * 2u) != 0;
+        }
+    }
+    accel_pmax_next = 0;
+    return ok && dav2_accel_finish();
+}
+
+int dav2_accel_maxpool2(const int16_t *in, int h, int w, int C, int16_t *out)
+{
+    if (!dav2_accel_init() || !accel_pmax_ok || !accel_vadd_ok || !accel_hlerp_ok
+        || h < 2 || w < 2 || C < 2 || (C & 1) || ((w * C) & 3) || (unsigned)C > accel_kmax
+        || ((((uintptr_t)in) | ((uintptr_t)out)) & 3u))
+        return 0;
+    const size_t mark = dav2_arena_mark();
+    int16_t *tmp = (int16_t *)dav2_arena_alloc((size_t)w * C * sizeof(int16_t));
+    int32_t *tab = (int32_t *)dav2_arena_alloc((size_t)accel_nrows / 2 * 3 * sizeof(int32_t));
+    const int ok = tmp && tab && accel_maxpool2_buf(in, h, w, C, out, tmp, tab);
+    dav2_arena_release(mark);
+    return ok;
 }
 
 int dav2_accel_exp_async(const int32_t *acc, uint32_t cr_base, int N, int M,
@@ -1287,6 +1359,106 @@ int dav2_accel_rng_get(int64_t *vmax, int64_t *vmin)
     accel_rng_valid = 0;
     *vmax = (int64_t)(((uint64_t)REG32(GEMM_RNG_XHI) << 32) | REG32(GEMM_RNG_XLO));
     *vmin = (int64_t)(((uint64_t)REG32(GEMM_RNG_NHI) << 32) | REG32(GEMM_RNG_NLO));
+    return 1;
+}
+
+/* Depthwise convolution (CTRL.dw): acc[m][n] = sum over taps j of
+ * img[pixel n, tap j][m] * w[m][j], for the C channels m and the oh*ow
+ * output pixels n. The block gathers the full patch of each pixel as for a
+ * plain convolution and meets channel m with its own taps only. wt is the
+ * packed layout: row m holds (w_j, 0) int8 pairs, the tap count rounded up
+ * to even with a zero tap (dav2_accel_dw_row_bytes() bytes per row). Returns
+ * 0 (caller computes on the CPU) outside the contract. */
+int dav2_accel_dw_row_bytes(int k)
+{
+    const int taps = k * k;
+    return 2 * (taps + (taps & 1));
+}
+
+int dav2_accel_rows(void) { return dav2_accel_init() ? (int)accel_nrows : 16; }
+int dav2_accel_gpitch_ok(void) { return dav2_accel_init() && accel_gpitch_ok && accel_dw_ok; }
+void dav2_accel_conv_pitch(int pitch) { accel_conv_pitch = pitch; }
+
+int dav2_accel_dwconv(const int16_t *img, int h, int w, int C, int k, int stride,
+                      int pad, const int8_t *wt, int32_t *acc, int32_t *stats, int pitch)
+{
+    return dav2_accel_dwconv_ex(img, h, w, C, k, stride, pad, wt, acc, stats, pitch, C, -1);
+}
+
+int dav2_accel_dwconv_ex(const int16_t *img, int h, int w, int C, int k, int stride,
+                         int pad, const int8_t *wt, int32_t *acc, int32_t *stats, int pitch,
+                         int stats_rows, long cr_base)
+{
+    if (pitch && (!accel_gpitch_ok || pitch < C || (pitch & 1) || pitch > 65535))
+        return 0;
+    const int onchip = cr_base >= 0;
+    if (!dav2_accel_init() || !accel_gather_ok || !accel_dw_ok)
+        return 0;
+    const int oh = (h + 2 * pad - k) / stride + 1;
+    const int ow = (w + 2 * pad - k) / stride + 1;
+    const int N = oh * ow, taps = k * k;
+    if ((C & 3) || C < 4 || k < 1 || k > 15 || stride < 1 || stride > 15 || pad > 15)
+        return 0;
+    /* the whole patch in one job: no split over taps */
+    if (taps > 255 || (unsigned)(taps * C) > accel_kmax || (taps + 1) * C + C > 4095)
+        return 0;
+    if (h > 65535 || w > 65535 || ow > 65535)
+        return 0;
+    if ((((uintptr_t)img) | ((uintptr_t)wt) | (onchip ? 0u : (uintptr_t)acc)
+         | ((uintptr_t)stats)) & 3u)
+        return 0;
+    if (onchip && (!accel_onchip_ok || cr_base + (long)N * C > DAV2_ACCEL_CR_WORDS))
+        return 0;
+    if (stats_rows < C)
+        return 0;
+    if (!dav2_accel_finish())
+        return 0;
+    const int nrows = (int)accel_nrows, wrow = dav2_accel_dw_row_bytes(k);
+    int t = 0;
+    for (int n0 = 0; n0 < N; n0 += nrows) {
+        int nt = N - n0;
+        if (nt > nrows) nt = nrows;
+        int iy = ((n0 + nt - 1) / ow) * stride - pad + k - 1;
+        if (iy > h - 1) iy = h - 1;
+        dav2_producer_need((iy + 1) * w);
+        REG32(GEMM_G_ADDR)   = (uint32_t)(uintptr_t)img;
+        REG32(GEMM_G_PITCH)  = (uint32_t)pitch;   /* a range of a wider pixel, or 0 */
+        REG32(GEMM_G_GEOM)   = ((uint32_t)h << 16) | (uint32_t)w;
+        REG32(GEMM_G_CHAN)   = ((uint32_t)ow << 16) | (uint32_t)C;
+        REG32(GEMM_G_CONV)   = (uint32_t)k | ((uint32_t)stride << 4) | ((uint32_t)pad << 8)
+                             | ((uint32_t)taps << 20);
+        REG32(GEMM_W_ADDR)   = (uint32_t)(uintptr_t)wt;
+        REG32(GEMM_W_STRIDE) = (uint32_t)wrow;
+        REG32(GEMM_A_STRIDE) = 0u;
+        REG32(GEMM_K_LEN)    = (uint32_t)(taps * C);
+        REG32(GEMM_M_LEN)    = (uint32_t)C;
+        /* row m of the result at acc + m N, or in the result RAM (words) */
+        REG32(GEMM_C_STRIDE) = onchip ? (uint32_t)N : (uint32_t)N * 4u;
+        REG32(GEMM_G_START)  = ((uint32_t)(n0 / ow) << 16) | (uint32_t)(n0 % ow);
+        REG32(GEMM_C_ADDR)   = onchip ? (uint32_t)(cr_base + n0) : (uint32_t)(uintptr_t)(acc + n0);
+        REG32(GEMM_N_ROWS)   = (uint32_t)nt;
+        /* tile t's {max, min} of channel m at stats[2 (t stats_rows + m)] */
+        REG32(GEMM_S_ADDR)   = stats ? (uint32_t)(uintptr_t)(stats + (size_t)t * stats_rows * 2) : 0u;
+        t++;
+        /* tap reuse (CTRL.greuse): stride 1 loads only each pixel's new
+         * kernel column; the tile is the same */
+        REG32(GEMM_CTRL)     = CTRL_START | CTRL_GATHER | CTRL_DW | (onchip ? CTRL_ONCHIP : 0u)
+                             | ((accel_greuse_ok && stride == 1) ? CTRL_GREUSE : 0u);
+        if (!accel_wait_simple("dw"))
+            return 0;
+        accel_cycles += REG32(GEMM_CYCLES);
+        accel_jobs++;
+        {
+            const unsigned long beats = (unsigned long)C * (wrow / 4)
+                                      + (unsigned long)nt * (taps * C / 2)
+                                      + (unsigned long)nt * C;
+            accel_beats += beats;
+            accel_bw += (unsigned long)C * (wrow / 4);
+            accel_ba += (unsigned long)nt * (taps * C / 2);
+            accel_bc += onchip ? 0ul : (unsigned long)nt * C;
+        }
+        accel_retries += REG32(GEMM_DBG4) >> 16;
+    }
     return 1;
 }
 
@@ -1532,6 +1704,108 @@ int dav2_accel_bigcheck(int N, int K, int M)
  * a non-square image. All in BRAM, so it runs before DDR3 exists -- and in
  * the whole-SoC simulation, which has no DDR3. A failure disables gather
  * mode only; convolutions then build im2col in software as before. */
+/* CTRL.dw against the CPU on a small image. Not fatal: a bitstream
+ * without the mode runs a plain gather and fails here, and only the
+ * depthwise path is turned off. */
+static int accel_check_dw(void)
+{
+    enum { H = 6, W = 5, C = 8, KS = 3, N = H * W };
+    int16_t *img = chk_a;                       /* H*W*C = 240 */
+    int8_t *wd = chk_w;                         /* C rows of 20 bytes */
+    const int wrow = dav2_accel_dw_row_bytes(KS);
+    uint32_t seed = 0x1357bdfu;
+    for (int i = 0; i < H * W * C; i++)
+        img[i] = (int16_t)((int32_t)(chk_rand(&seed) % 16383u) - 8191);
+    for (int i = 0; i < C * wrow; i++) wd[i] = 0;
+    for (int m = 0; m < C; m++)
+        for (int j = 0; j < KS * KS; j++)
+            wd[m * wrow + 2 * j] = (int8_t)((int32_t)(chk_rand(&seed) % 255u) - 127);
+    for (int m = 0; m < C; m++)
+        for (int oy = 0; oy < H; oy++)
+            for (int ox = 0; ox < W; ox++) {
+                int32_t s = 0;
+                for (int ky = 0; ky < KS; ky++)
+                    for (int kx = 0; kx < KS; kx++) {
+                        const int iy = oy + ky - 1, ix = ox + kx - 1;
+                        if (iy < 0 || iy >= H || ix < 0 || ix >= W) continue;
+                        s += (int32_t)img[(iy * W + ix) * C + m] * wd[m * wrow + 2 * (ky * KS + kx)];
+                    }
+                chk_sw[m * N + oy * W + ox] = s;
+            }
+    for (int i = 0; i < C * N; i++) chk_hw[i] = 0x55555555;
+    int bad = dav2_accel_dwconv(img, H, W, C, KS, 1, 1, wd, chk_hw, 0, 0) ? 0 : -1;
+    for (int i = 0; bad >= 0 && i < C * N; i++)
+        if (chk_hw[i] != chk_sw[i]) {
+            if (bad < 4)
+                printf("  dw mismatch at %d: hw %d != sw %d\n", i, (int)chk_hw[i], (int)chk_sw[i]);
+            bad++;
+        }
+    if (bad) {
+        printf("GEMM accelerator: depthwise self-test failed (%d), depthwise on the CPU\n", bad);
+        accel_dw_ok = 0;
+    } else {
+        printf("GEMM accelerator: depthwise self-test ok (%dx%dx%d, 3x3 pad 1)\n", H, W, C);
+        /* G_PITCH: the same C channels as channels 4 .. 4 + C - 1 of a
+         * C + 8 channel image */
+        enum { P = C + 8 };
+        int16_t *wide = chk_a + 512;                /* H*W*P = 480 */
+        for (int px = 0; px < H * W; px++)
+            for (int j = 0; j < P; j++)
+                wide[px * P + j] = (j >= 4 && j < 4 + C) ? img[px * C + j - 4] : (int16_t)(7 * j - px);
+        for (int i = 0; i < C * N; i++) chk_hw[i] = 0x55555555;
+        int pbad = dav2_accel_dwconv(wide + 4, H, W, C, KS, 1, 1, wd, chk_hw, 0, P) ? 0 : -1;
+        for (int i = 0; pbad >= 0 && i < C * N; i++)
+            if (chk_hw[i] != chk_sw[i]) pbad++;
+        if (pbad) {
+            printf("GEMM accelerator: gather-pitch self-test failed (%d), groups are copied\n", pbad);
+            accel_gpitch_ok = 0;
+        } else {
+            printf("GEMM accelerator: gather-pitch self-test ok\n");
+        }
+    }
+    return 0;
+}
+
+/* CTRL.pmax: 2 x 2 max pooling against the CPU. Not fatal: without the
+ * mode the jobs add or interpolate, the test fails and pooling stays on
+ * the CPU. */
+static int accel_check_pmax(void)
+{
+    enum { H = 5, W = 6, C = 8 };
+    int16_t *img = chk_a;                        /* 240 */
+    int16_t *hw = chk_a + 256, *sw = chk_a + 512;  /* 2 x 3 x 8 = 48 each */
+    uint32_t seed = 0x9abcdefu;
+    for (int i = 0; i < H * W * C; i++)
+        img[i] = (int16_t)((int32_t)(chk_rand(&seed) % 16383u) - 8191);
+    for (int oy = 0; oy < H / 2; oy++)
+        for (int ox = 0; ox < W / 2; ox++)
+            for (int c = 0; c < C; c++) {
+                int16_t m = -32768;
+                for (int d = 0; d < 4; d++) {
+                    const int16_t v = img[((2 * oy + d / 2) * W + 2 * ox + d % 2) * C + c];
+                    if (v > m) m = v;
+                }
+                sw[(oy * (W / 2) + ox) * C + c] = m;
+                hw[(oy * (W / 2) + ox) * C + c] = 0x5555;
+            }
+    int16_t *tmp = chk_a + 768;                  /* W C = 48 */
+    int32_t *tab = (int32_t *)(chk_a + 1024);    /* NROWS / 2 * 3 words */
+    int bad = (accel_vadd_ok && accel_hlerp_ok
+               && accel_maxpool2_buf(img, H, W, C, hw, tmp, tab)) ? 0 : -1;
+    for (int i = 0; bad >= 0 && i < (H / 2) * (W / 2) * C; i++)
+        if (hw[i] != sw[i]) {
+            if (bad < 4) printf("  pmax mismatch at %d: hw %d != sw %d\n", i, hw[i], sw[i]);
+            bad++;
+        }
+    if (bad) {
+        printf("GEMM accelerator: max-pooling self-test failed (%d), pooling on the CPU\n", bad);
+        accel_pmax_ok = 0;
+    } else {
+        printf("GEMM accelerator: max-pooling self-test ok (%dx%dx%d)\n", H, W, C);
+    }
+    return 0;
+}
+
 static int accel_check_gather(void)
 {
     enum { H = 5, W = 4, C = 8, KS = 3, M = 4, N = H * W, K = KS * KS * C };
@@ -1685,6 +1959,57 @@ static int accel_check_epilogue(void)
         printf("GEMM accelerator: add/ReLU self-test ok\n");
     }
     return 0;      /* the plain paths are still good */
+}
+
+/* RQ_CLAMP: ReLU and an upper limit (ReLU6) against the CPU. Not fatal:
+ * without the register the limit is missing, the test fails, and ReLU6
+ * stays on the CPU. */
+static int accel_check_clamp(void)
+{
+    enum { N = 20, M = 8, TOP = 1000 };
+    int32_t *par = (int32_t *)chk_mem((size_t)(3 * M) * sizeof(int32_t));
+    int32_t *acc = chk_sw;                      /* M x N int32 */
+    int16_t *out = chk_a + 256;                 /* N x M int16 */
+    uint32_t seed = 0x2468bdfu;
+    if (!par)
+        return 0;
+    for (int i = 0; i < M * N; i++)
+        acc[i] = (int32_t)(chk_rand(&seed) % 2000001u) - 1000000;
+    for (int m = 0; m < M; m++) {
+        par[3 * m]     = (int32_t)(0x40000000u + chk_rand(&seed) % 0x3fffffffu);
+        par[3 * m + 1] = 38 + (int32_t)(chk_rand(&seed) % 4u);
+        par[3 * m + 2] = (int32_t)(chk_rand(&seed) % 2001u) - 1000;
+    }
+    dav2_rq_epi_t epi;
+    memset(&epi, 0, sizeof epi);
+    epi.relu = 1;
+    epi.clamp = 1;
+    epi.clamp_hi = TOP;
+    int32_t amax = 0;
+    int bad = 0;
+    if (!dav2_accel_requant_rows_async(acc, N, M, 0, M, par, out, &amax, &epi)
+        || !dav2_accel_finish())
+        bad = -1;
+    for (int n = 0; bad >= 0 && n < N; n++)
+        for (int m = 0; m < M; m++) {
+            int32_t e = chk_sat(chk_apply(acc[m * N + n], par[3 * m], par[3 * m + 1])
+                                + par[3 * m + 2]);
+            if (e < 0) e = 0;
+            if (e > TOP) e = TOP;
+            if (out[n * M + m] != e) {
+                if (bad < 4)
+                    printf("  clamp mismatch n=%d m=%d: hw %d != %d\n", n, m, (int)out[n * M + m],
+                           (int)e);
+                bad++;
+            }
+        }
+    if (bad) {
+        printf("GEMM accelerator: ReLU6 (RQ_CLAMP) self-test failed (%d), ReLU6 on the CPU\n", bad);
+        accel_clamp_ok = 0;
+    } else {
+        printf("GEMM accelerator: ReLU6 (RQ_CLAMP) self-test ok\n");
+    }
+    return 0;
 }
 
 /* The lookup table (CTRL.lut): a random table in dav2_scratch (40 kB of
@@ -2599,6 +2924,8 @@ int dav2_accel_check(void)
     if (!bad)
         bad = accel_check_gather();
     if (!bad)
+        bad = accel_check_dw();
+    if (!bad)
         bad = accel_check_epilogue();
     if (!bad)
         bad = accel_check_lut();
@@ -2626,6 +2953,10 @@ int dav2_accel_check(void)
         bad = accel_check_hlerp();
     if (!bad)
         bad = accel_check_vadd();
+    if (!bad)
+        bad = accel_check_pmax();
+    if (!bad)
+        bad = accel_check_clamp();
     return bad;
 }
 
@@ -2691,6 +3022,40 @@ int dav2_accel_conv(const int16_t *img, int h, int w, int C, int k, int stride,
     (void)img; (void)h; (void)w; (void)C; (void)k; (void)stride; (void)pad;
     (void)wt; (void)M; (void)acc;
     if (st) { st->v = 0; st->tiles = 0; }
+    return 0;
+}
+
+int dav2_accel_dw_row_bytes(int k)
+{
+    const int taps = k * k;
+    return 2 * (taps + (taps & 1));
+}
+
+int dav2_accel_rows(void) { return 16; }
+int dav2_accel_gpitch_ok(void) { return 0; }
+void dav2_accel_conv_pitch(int pitch) { (void)pitch; }
+
+int dav2_accel_maxpool2(const int16_t *in, int h, int w, int C, int16_t *out)
+{
+    (void)in; (void)h; (void)w; (void)C; (void)out;
+    return 0;
+}
+
+int dav2_accel_dwconv_ex(const int16_t *img, int h, int w, int C, int k, int stride,
+                         int pad, const int8_t *wt, int32_t *acc, int32_t *stats, int pitch,
+                         int stats_rows, long cr_base)
+{
+    (void)img; (void)h; (void)w; (void)C; (void)k; (void)stride; (void)pad; (void)wt;
+    (void)acc; (void)stats; (void)pitch; (void)stats_rows; (void)cr_base;
+    return 0;
+}
+
+int dav2_accel_dwconv(const int16_t *img, int h, int w, int C, int k, int stride,
+                      int pad, const int8_t *wt, int32_t *acc, int32_t *stats, int pitch)
+{
+    (void)stats; (void)pitch;
+    (void)img; (void)h; (void)w; (void)C; (void)k; (void)stride; (void)pad;
+    (void)wt; (void)acc;
     return 0;
 }
 

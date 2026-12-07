@@ -18,10 +18,11 @@
 //
 // The output picture, for the default parameters:
 //
-//   x 0..639      the camera picture, input columns 320..959 (the centre),
-//                 one line late. A white frame marks the part the model sees.
-//   x 640..1269   the depth map, CAP_N x CAP_N pixels, each shown as a
-//   y 45..674     CAP_STEP x CAP_STEP square, through an inferno colour map.
+//   x 1028..1279  the depth map, CAP_N x CAP_N pixels, each shown as a
+//   y 0..251      DEP_STEP x DEP_STEP square, through an inferno colour map.
+//                 It is drawn on top of everything else.
+//   x 325..954    the camera picture, only the capture square (the part the
+//   y 45..674     model sees), at its own position. A white frame marks it.
 //   elsewhere     black.
 //
 // Capture: on request (CTRL.grab), one whole input frame is sampled: every
@@ -65,10 +66,9 @@ module student_hdmi #(
   parameter int unsigned CAP_STEP    = 5,
   parameter int unsigned CAP_X0      = 325,
   parameter int unsigned CAP_Y0      = 45,
-  parameter int unsigned LEFT_X0     = 320,    // first input column shown
-  parameter int unsigned LEFT_W      = 640,    // width of the camera panel
-  parameter int unsigned DEP_X0      = 640,    // position of the depth panel
-  parameter int unsigned DEP_Y0      = 45,
+  parameter int unsigned DEP_STEP    = 2,      // depth pixel size on the monitor
+  parameter int unsigned DEP_X0      = 1280 - CAP_N * DEP_STEP, // top right corner
+  parameter int unsigned DEP_Y0      = 0,
   parameter int unsigned MEAS_CYCLES = 65536,  // lane alignment window
   parameter int unsigned MMCM_WAIT   = 1 << 20 // clk_i cycles unlocked before an MMCM reset
 ) (
@@ -94,8 +94,9 @@ module student_hdmi #(
   localparam int unsigned CAW  = $clog2(NPIX);          // capture RAM address
   localparam int unsigned DWW  = $clog2((NPIX + 3) / 4); // depth RAM word address
   localparam int unsigned SPAN = CAP_N * CAP_STEP;
+  localparam int unsigned DSPAN = CAP_N * DEP_STEP;
   localparam int unsigned RECIP = (65536 + CAP_STEP - 1) / CAP_STEP;
-  localparam int unsigned LBW  = $clog2(LEFT_W);
+  localparam int unsigned DRECIP = (65536 + DEP_STEP - 1) / DEP_STEP;
 
   assign rx_hpa_o  = 1'b1;
   assign rx_txen_o = 1'b1;
@@ -421,6 +422,12 @@ module student_hdmi #(
     return p[27:16];
   endfunction
 
+  function automatic logic [11:0] div_dstep(input logic [11:0] v);
+    logic [31:0] p;
+    p = 32'(v) * 32'(DRECIP);
+    return p[27:16];
+  endfunction
+
   logic        b_de, b_hs, b_vs;
   logic [23:0] b_rgb;
   logic [11:0] b_x, b_y;
@@ -444,12 +451,12 @@ module student_hdmi #(
     b_y    <= a_y;
     b_capx <= (a_x >= 12'(CAP_X0)) && (a_x < 12'(CAP_X0 + SPAN));
     b_capy <= (a_y >= 12'(CAP_Y0)) && (a_y < 12'(CAP_Y0 + SPAN));
-    b_depx <= (a_x >= 12'(DEP_X0)) && (a_x < 12'(DEP_X0 + SPAN));
-    b_depy <= (a_y >= 12'(DEP_Y0)) && (a_y < 12'(DEP_Y0 + SPAN));
+    b_depx <= (a_x >= 12'(DEP_X0)) && (a_x < 12'(DEP_X0 + DSPAN));
+    b_depy <= (a_y >= 12'(DEP_Y0)) && (a_y < 12'(DEP_Y0 + DSPAN));
     b_cx   <= div_step(cxr);
     b_cy   <= div_step(cyr);
-    b_dx   <= div_step(dxr);
-    b_dy   <= div_step(dyr);
+    b_dx   <= div_dstep(dxr);
+    b_dy   <= div_dstep(dyr);
     b_capk <= (div_step(cxr) * 12'(CAP_STEP) == cxr) && (div_step(cyr) * 12'(CAP_STEP) == cyr);
     b_cap  <= cap_act_q;
   end
@@ -458,7 +465,8 @@ module student_hdmi #(
 
   logic        c_de, c_hs, c_vs;
   logic [11:0] c_x, c_y;
-  logic        c_dep;
+  logic        c_dep, c_in;
+  logic [23:0] c_rgb;
   logic [2:0]  c_bar;     // colour bar index, 0..7 across the depth panel
   logic [CAW-1:0] c_daddr;
   logic        cap_we_q;
@@ -472,6 +480,8 @@ module student_hdmi #(
     c_x      <= b_x;
     c_y      <= b_y;
     c_dep    <= b_depx & b_depy;
+    c_in     <= b_capx & b_capy;
+    c_rgb    <= b_rgb;
     // 8 * b_dx / CAP_N, as a multiply by floor(2^13 / CAP_N) and a shift
     c_bar    <= 3'((32'(b_dx) * 32'(8192 / CAP_N)) >> 10);
     c_daddr  <= CAW'(b_dy * 12'(CAP_N)) + CAW'(b_dx);
@@ -484,29 +494,15 @@ module student_hdmi #(
   (* ram_style = "block" *) logic [23:0] cap_ram [2**CAW];
   always_ff @(posedge clk_pix) if (cap_we_q) cap_ram[cap_wa_q] <= cap_wd_q;
 
-  // Line buffer: input columns LEFT_X0 .. LEFT_X0+LEFT_W-1 of this line,
-  // read back as columns 0 .. LEFT_W-1 of the next line. A column is always
-  // read before the same line overwrites it, since LEFT_X0 > 0.
-  (* ram_style = "block" *) logic [23:0] lb_ram [2**LBW];
-  logic [23:0] lb_rd_q;
-  always_ff @(posedge clk_pix) begin
-    if (a_de && a_x >= 12'(LEFT_X0) && a_x < 12'(LEFT_X0 + LEFT_W))
-      lb_ram[LBW'(a_x - 12'(LEFT_X0))] <= a_rgb;
-    lb_rd_q <= lb_ram[LBW'(a_x)];
-  end
-  // lb_rd_q lines up with stage B, lb_b with stage C, lb_d with stage D.
-  logic [23:0] lb_b;
-  always_ff @(posedge clk_pix) lb_b <= lb_rd_q;
-
   // ------------------------------------------------ stage D: depth RAM read
 
   (* ram_style = "block" *) logic [31:0] dep_ram [2**DWW];
   logic [31:0] dep_rd_q;
   logic [1:0]  d_byte;
-  logic        d_de, d_hs, d_vs, d_dep;
+  logic        d_de, d_hs, d_vs, d_dep, d_in;
   logic [2:0]  d_bar;
   logic [11:0] d_x, d_y;
-  logic [23:0] lb_d;
+  logic [23:0] d_rgb;
 
   always_ff @(posedge clk_pix) begin
     dep_rd_q <= dep_ram[DWW'(c_daddr >> 2)];
@@ -515,10 +511,11 @@ module student_hdmi #(
     d_hs     <= c_hs;
     d_vs     <= c_vs;
     d_dep    <= c_dep;
+    d_in     <= c_in;
     d_bar    <= c_bar;
     d_x      <= c_x;
     d_y      <= c_y;
-    lb_d     <= lb_b;
+    d_rgb    <= c_rgb;
   end
 
   // ------------------------------------------- stage E: colour map, compose
@@ -608,8 +605,8 @@ module student_hdmi #(
     endcase
   end
 
-  // The white frame: the capture square, as seen in the camera panel.
-  localparam int unsigned FX0 = CAP_X0 - LEFT_X0;
+  // The white frame: one pixel around the capture square.
+  localparam int unsigned FX0 = CAP_X0;
   logic on_frame;
   assign on_frame = !nof_s[2]
       && (((d_x == 12'(FX0 - 1) || d_x == 12'(FX0 + SPAN))
@@ -623,10 +620,11 @@ module student_hdmi #(
     e_de <= d_de;
     e_hs <= d_hs;
     e_vs <= d_vs;
-    if (!d_de)                  e_rgb <= '0;
-    else if (d_x < 12'(LEFT_W)) e_rgb <= on_frame ? 24'hFFFFFF : lb_d;
-    else if (d_dep)             e_rgb <= bars_s[2] ? bar : CMAP[depth8];
-    else                        e_rgb <= '0;
+    if (!d_de)         e_rgb <= '0;
+    else if (d_dep)    e_rgb <= bars_s[2] ? bar : CMAP[depth8];
+    else if (on_frame) e_rgb <= 24'hFFFFFF;
+    else if (d_in)     e_rgb <= d_rgb;
+    else               e_rgb <= '0;
   end
 
   // ============================================================ output lanes

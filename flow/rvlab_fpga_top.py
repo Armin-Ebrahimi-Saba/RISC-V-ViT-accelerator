@@ -36,7 +36,8 @@ class RvlabFpgaTop(Block):
             for k, v in srcs.defines.items():
                 defines += ['-verilog_define', f"{k}={v}"]
 
-            t.synth_design(top=self.name, part=self.part, rtl=True, *defines)
+            t.synth_design(top=self.name, part=self.part, rtl=True,
+                include_dirs=self.src_dir / "rtl" / "student", *defines)
             t.start_gui()
 
     def vivado_generate_reports(self, cwd: Path, r: Result, t: Vivado):
@@ -97,6 +98,7 @@ class RvlabFpgaTop(Block):
             t.synth_design(top=self.name, part=self.part,
                 directive="PerformanceOptimized",
                 flatten_hierarchy="rebuilt", # choices: full, none, rebuilt
+                include_dirs=self.src_dir / "rtl" / "student",
                 *defines 
             )
             t.opt_design(directive="NoBramPowerOpt")
@@ -122,7 +124,11 @@ class RvlabFpgaTop(Block):
             t.link_design(name=self.name)
             
             t.place_design(directive="AltSpreadLogic_high")
+            # Physical optimisation after placement and after routing. It
+            # fixes long paths, for example cache tag -> CPU prefetch buffer.
+            t.phys_opt_design(directive="AggressiveExplore")
             t.route_design()
+            t.phys_opt_design(directive="AggressiveExplore")
 
             t.write_checkpoint(r.dcp)
             t.write_verilog(r.verilog_funcsim, mode="funcsim")

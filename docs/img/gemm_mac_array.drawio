@@ -1,0 +1,222 @@
+<mxfile host="65bd71144e" scale="5" border="0">
+    <diagram name="Matrix multiply array" id="macarray">
+        <mxGraphModel dx="3045" dy="2270" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1350" pageHeight="750" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="cnt" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFE6CC;strokeColor=#D79B00;fontSize=11;" value="Column counter k: one read address for all 128 row RAMs, one 32-bit word per cycle" vertex="1">
+                    <mxGeometry height="80" width="200" x="-60" y="-2" as="geometry"/>
+                </mxCell>
+                <mxCell id="abus" parent="1" style="whiteSpace=wrap;html=1;fillColor=#FFE6CC;strokeColor=#D79B00;fontSize=11;" value="" vertex="1">
+                    <mxGeometry height="500" width="16" x="32" y="123" as="geometry"/>
+                </mxCell>
+                <mxCell id="ec" edge="1" parent="1" source="cnt" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="abus" value="">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="sel" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E1D5E7;strokeColor=#9673A6;fontSize=11;" value="Weight selector: 2 weights per cycle, w[k] and w[k+1], as int16. int8 mode: 4 weights per 32-bit beat, one beat every 2 cycles. int16 mode: 2 weights per beat, optional right shift" vertex="1">
+                    <mxGeometry height="80" width="300" x="370" y="-2" as="geometry"/>
+                </mxCell>
+                <mxCell id="L0" parent="1" style="rounded=0;whiteSpace=wrap;html=1;dashed=1;fillColor=none;align=left;verticalAlign=top;spacingLeft=6;fontStyle=1;fontSize=11;" value="Lane 0" vertex="1">
+                    <mxGeometry height="130" width="995" x="125" y="130" as="geometry"/>
+                </mxCell>
+                <mxCell id="ram0" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#DAE8FC;strokeColor=#6C8EBF;fontSize=11;" value="Row BRAM 0: 1024 × 32 bit (1 BRAM36). One word holds a[k] and a[k+1] (2 × int16)" vertex="1">
+                    <mxGeometry height="85" width="160" x="140" y="160" as="geometry"/>
+                </mxCell>
+                <mxCell id="m00" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=11;" value="Multiplier 0 (DSP48): a[k] × w[k] → int32" vertex="1">
+                    <mxGeometry height="42" width="150" x="370" y="155" as="geometry"/>
+                </mxCell>
+                <mxCell id="m10" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=11;" value="Multiplier 1 (DSP48): a[k+1] × w[k+1] → int32" vertex="1">
+                    <mxGeometry height="42" width="150" x="370" y="208" as="geometry"/>
+                </mxCell>
+                <mxCell id="add0" parent="1" style="ellipse;whiteSpace=wrap;html=1;fillColor=#FFF2CC;strokeColor=#D6B656;fontSize=11;" value="Adder: acc + p0 + p1 (int32)" vertex="1">
+                    <mxGeometry height="55" width="120" x="615" y="175" as="geometry"/>
+                </mxCell>
+                <mxCell id="acc0" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=11;" value="Accumulator (int32)" vertex="1">
+                    <mxGeometry height="55" width="110" x="785" y="175" as="geometry"/>
+                </mxCell>
+                <mxCell id="sh0" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#DAE8FC;strokeColor=#6C8EBF;fontSize=11;" value="Shadow register (int32)" vertex="1">
+                    <mxGeometry height="55" width="105" x="990" y="175" as="geometry"/>
+                </mxCell>
+                <mxCell id="ea0" edge="1" parent="1" source="abus" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="ram0" value="address">
+                    <mxGeometry relative="1" x="-0.8477" y="13" as="geometry">
+                        <mxPoint as="offset"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="ew00" edge="1" parent="1" source="sel" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;entryX=0.5;entryY=0;entryDx=0;entryDy=0;exitX=0.25;exitY=1;exitDx=0;exitDy=0;" target="m00" value="w[k], w[k+1] (same for all lanes)">
+                    <mxGeometry relative="1" x="-0.1688" as="geometry">
+                        <mxPoint as="offset"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="eb00" edge="1" parent="1" source="ram0" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="m00" value="a[k]">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="eb10" edge="1" parent="1" source="ram0" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="m10" value="a[k+1]">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ep00" edge="1" parent="1" source="m00" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="add0" value="p0">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ep10" edge="1" parent="1" source="m10" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="add0" value="p1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="es0" edge="1" parent="1" source="add0" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="acc0" value="">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ef0" edge="1" parent="1" source="acc0" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;dashed=1;" target="add0" value="feedback">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="840" y="250"/>
+                            <mxPoint x="675" y="250"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="ed0" edge="1" parent="1" source="acc0" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="sh0" value="end of row">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="eo0" edge="1" parent="1" source="sh0" style="html=1;endArrow=block;fontSize=10;entryX=0;entryY=0.155;entryDx=0;entryDy=0;entryPerimeter=0;edgeStyle=elbowEdgeStyle;elbow=vertical;" target="drn" value="">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="L1" parent="1" style="rounded=0;whiteSpace=wrap;html=1;dashed=1;fillColor=none;align=left;verticalAlign=top;spacingLeft=6;fontStyle=1;fontSize=11;" value="Lane 1" vertex="1">
+                    <mxGeometry height="130" width="995" x="125" y="280" as="geometry"/>
+                </mxCell>
+                <mxCell id="ram1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#DAE8FC;strokeColor=#6C8EBF;fontSize=11;" value="Row BRAM 1: 1024 × 32 bit (1 BRAM36). One word holds a[k] and a[k+1] (2 × int16)" vertex="1">
+                    <mxGeometry height="85" width="160" x="140" y="310" as="geometry"/>
+                </mxCell>
+                <mxCell id="m01" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=11;" value="Multiplier 0 (DSP48): a[k] × w[k] → int32" vertex="1">
+                    <mxGeometry height="42" width="150" x="370" y="305" as="geometry"/>
+                </mxCell>
+                <mxCell id="m11" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=11;" value="Multiplier 1 (DSP48): a[k+1] × w[k+1] → int32" vertex="1">
+                    <mxGeometry height="42" width="150" x="370" y="358" as="geometry"/>
+                </mxCell>
+                <mxCell id="add1" parent="1" style="ellipse;whiteSpace=wrap;html=1;fillColor=#FFF2CC;strokeColor=#D6B656;fontSize=11;" value="Adder: acc + p0 + p1 (int32)" vertex="1">
+                    <mxGeometry height="55" width="120" x="615" y="325" as="geometry"/>
+                </mxCell>
+                <mxCell id="acc1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=11;" value="Accumulator (int32)" vertex="1">
+                    <mxGeometry height="55" width="110" x="785" y="325" as="geometry"/>
+                </mxCell>
+                <mxCell id="sh1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#DAE8FC;strokeColor=#6C8EBF;fontSize=11;" value="Shadow register (int32)" vertex="1">
+                    <mxGeometry height="55" width="105" x="990" y="325" as="geometry"/>
+                </mxCell>
+                <mxCell id="ea1" edge="1" parent="1" source="abus" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;entryX=0;entryY=0.75;entryDx=0;entryDy=0;" target="ram1" value="">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ew01" edge="1" parent="1" source="sel" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;entryX=0.5;entryY=0;entryDx=0;entryDy=0;exitX=0.583;exitY=1.008;exitDx=0;exitDy=0;exitPerimeter=0;" target="m01">
+                    <mxGeometry relative="1" x="-0.1151" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="545" y="293"/>
+                            <mxPoint x="445" y="293"/>
+                        </Array>
+                        <mxPoint x="545" y="50" as="sourcePoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="eb01" edge="1" parent="1" source="ram1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="m01" value="a[k]">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="eb11" edge="1" parent="1" source="ram1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="m11" value="a[k+1]">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ep01" edge="1" parent="1" source="m01" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="add1" value="p0">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ep11" edge="1" parent="1" source="m11" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="add1" value="p1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="es1" edge="1" parent="1" source="add1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="acc1" value="">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ef1" edge="1" parent="1" source="acc1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;dashed=1;" target="add1" value="feedback">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="840" y="400"/>
+                            <mxPoint x="675" y="400"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="ed1" edge="1" parent="1" source="acc1" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="sh1" value="end of row">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="eo1" edge="1" parent="1" source="sh1" style="edgeStyle=elbowEdgeStyle;html=1;endArrow=block;fontSize=10;elbow=vertical;" target="drn" value="">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="L2" parent="1" style="rounded=0;whiteSpace=wrap;html=1;dashed=1;fillColor=none;align=left;verticalAlign=top;spacingLeft=6;fontStyle=1;fontSize=11;" value="Lane 127" vertex="1">
+                    <mxGeometry height="130" width="995" x="125" y="470" as="geometry"/>
+                </mxCell>
+                <mxCell id="ram2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#DAE8FC;strokeColor=#6C8EBF;fontSize=11;" value="Row BRAM 127: 1024 × 32 bit (1 BRAM36). One word holds a[k] and a[k+1] (2 × int16)" vertex="1">
+                    <mxGeometry height="85" width="160" x="140" y="500" as="geometry"/>
+                </mxCell>
+                <mxCell id="m02" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=11;" value="Multiplier 0 (DSP48): a[k] × w[k] → int32" vertex="1">
+                    <mxGeometry height="42" width="150" x="370" y="495" as="geometry"/>
+                </mxCell>
+                <mxCell id="m12" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=11;" value="Multiplier 1 (DSP48): a[k+1] × w[k+1] → int32" vertex="1">
+                    <mxGeometry height="42" width="150" x="370" y="548" as="geometry"/>
+                </mxCell>
+                <mxCell id="add2" parent="1" style="ellipse;whiteSpace=wrap;html=1;fillColor=#FFF2CC;strokeColor=#D6B656;fontSize=11;" value="Adder: acc + p0 + p1 (int32)" vertex="1">
+                    <mxGeometry height="55" width="120" x="610" y="515" as="geometry"/>
+                </mxCell>
+                <mxCell id="acc2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#D5E8D4;strokeColor=#82B366;fontSize=11;" value="Accumulator (int32)" vertex="1">
+                    <mxGeometry height="55" width="110" x="785" y="515" as="geometry"/>
+                </mxCell>
+                <mxCell id="sh2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#DAE8FC;strokeColor=#6C8EBF;fontSize=11;" value="Shadow register (int32)" vertex="1">
+                    <mxGeometry height="55" width="105" x="990" y="515" as="geometry"/>
+                </mxCell>
+                <mxCell id="ea2" edge="1" parent="1" source="abus" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="ram2" value="">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ew02" edge="1" parent="1" source="sel" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;exitX=0.583;exitY=0.997;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;exitPerimeter=0;" target="m02">
+                    <mxGeometry relative="1" x="-0.016" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="545" y="483"/>
+                            <mxPoint x="445" y="483"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="SrTXGIq4h_YzQq8k403T-1" connectable="0" parent="ew02" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];inheritText=fontFamily,fontColor,textOpacity,labelBorderColor,labelBorderWidth,labelBackgroundColor,defaultLabelBackgroundColor,labelPadding;fontSize=26;fontStyle=0" value="&lt;span style=&quot;color: rgb(0, 0, 0); white-space: normal; background-color: rgb(236, 236, 236);&quot;&gt;⋮&lt;/span&gt;" vertex="1">
+                    <mxGeometry relative="1" x="0.3435" y="-3" as="geometry">
+                        <mxPoint y="14" as="offset"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="eb02" edge="1" parent="1" source="ram2" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="m02" value="a[k]">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="eb12" edge="1" parent="1" source="ram2" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="m12" value="a[k+1]">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ep02" edge="1" parent="1" source="m02" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="add2" value="p0">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ep12" edge="1" parent="1" source="m12" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="add2" value="p1">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="es2" edge="1" parent="1" source="add2" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="acc2" value="">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ef2" edge="1" parent="1" source="acc2" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;dashed=1;" target="add2" value="feedback">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="840" y="590"/>
+                            <mxPoint x="670" y="590"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="ed2" edge="1" parent="1" source="acc2" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;" target="sh2" value="end of row">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="eo2" edge="1" parent="1" source="sh2" style="edgeStyle=elbowEdgeStyle;html=1;endArrow=block;fontSize=10;elbow=vertical;" target="drn" value="">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="drn" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#E1D5E7;strokeColor=#9673A6;fontSize=11;" value="Drain multiplexer: sends one shadow register per cycle to the memory interface while the lanes compute the next weight row. It also tracks the largest and smallest int32 value of the row" vertex="1">
+                    <mxGeometry height="470" width="170" x="1180" y="130" as="geometry"/>
+                </mxCell>
+                <mxCell id="out" edge="1" parent="1" source="drn" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;fontSize=10;exitX=1;exitY=0.5;exitDx=0;exitDy=0;" value="int32 sums, max, min (to the memory interface)">
+                    <mxGeometry relative="1" x="1" y="25" as="geometry">
+                        <mxPoint x="20" y="10" as="offset"/>
+                        <mxPoint x="1450" y="365" as="targetPoint"/>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="note" parent="1" style="rounded=0;align=left;spacingLeft=8;whiteSpace=wrap;html=1;fillColor=#F5F5F5;strokeColor=#666666;fontSize=11;" value="Per cycle: 128 lanes × 2 products = 256 multiply-adds. All lanes get the same two weights (broadcast). Each lane reads its own activation row. No data moves between lanes, so this is not a systolic array. Each accumulator holds one output value for a whole weight row (output stationary)." vertex="1">
+                    <mxGeometry height="60" width="1150" x="20" y="640" as="geometry"/>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+</mxfile>

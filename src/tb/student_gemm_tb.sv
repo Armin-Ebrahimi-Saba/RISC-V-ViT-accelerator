@@ -79,6 +79,8 @@ module student_gemm_tb;
   localparam logic [31:0] R_RNG_XHI  = 32'hb8;
   localparam logic [31:0] R_RNG_NLO  = 32'hbc;
   localparam logic [31:0] R_RNG_NHI  = 32'hc0;
+  localparam logic [31:0] R_RQ_CLAMP = 32'hc4;
+  localparam logic [31:0] R_G_PITCH  = 32'hc8;
   localparam logic [31:0] RS_BASE    = 32'h8018_0000;   // range table: scales
   localparam logic [31:0] RB_BASE    = 32'h8018_8000;   // range table: biases
   localparam logic [31:0] L_BASE     = 32'h801C_0000;   // requant: lookup table
@@ -517,6 +519,102 @@ module student_gemm_tb;
   // The interpolating lookup table (CTRL.lutint): 256 words, word i =
   // {L[i+1], L[i]}; out = L[i] + ((L[i+1] - L[i]) * f >>> 6) for u = h + 8192,
   // i = u >> 6, f = u & 63. The first job loads the table, the second uses it.
+
+  // Depthwise convolution (CTRL.dw): output channel m = input channel m,
+  // M = C, k x k taps. Weight row m holds (w_j, 0) int8 pairs, the tap count
+  // rounded up to even with a zero tap; row stride wstride bytes.
+  // G_PITCH for the next run_dwconv: channels per pixel in memory (0 = C);
+  // the job then reads channels 2 .. 2 + C - 1
+  int pitch_tb = 0;
+
+  task automatic run_dwconv(input int h, input int w, input int C, input int k,
+                            input int stride, input int pad);
+    int P = pitch_tb ? pitch_tb : C;
+    int c0 = pitch_tb ? 2 : 0;
+    int oh = (h + 2*pad - k) / stride + 1;
+    int ow = (w + 2*pad - k) / stride + 1;
+    int ndim = oh * ow;
+    int taps = k * k;
+    int kd = 2 * (taps + taps % 2);        // weight bytes per row
+    int mismatches = 0;
+    logic [31:0] st, cyc;
+    longint total_cyc = 0;
+    int guard;
+    $display("--- DWCONV %0dx%0dx%0d k=%0d s=%0d p=%0d -> %0dx%0d%s%s", h, w, C, k, stride, pad,
+             oh, ow, (ctrl_extra & 32'h2000) ? ", ReLU" : "", pitch_tb ? ", pitch" : "");
+    for (int i = 0; i < h*w*P/2 + 2; i++)
+      memory.mem[mem_word(I_BASE) + i] = {16'($signed($urandom % 16383) - 8191),
+                                          16'($signed($urandom % 16383) - 8191)};
+    for (int m = 0; m < C; m++)
+      for (int j = 0; j < kd / 2; j++) begin
+        poke_w(m, 2*j, kd, (j < taps) ? 8'($signed($urandom % 255) - 127) : 8'd0);
+        poke_w(m, 2*j + 1, kd, 8'd0);
+      end
+    for (int i = 0; i < C * ndim; i++)
+      memory.mem[mem_word(C_BASE) + i] = 32'hdead_beef;
+    for (int n0 = 0; n0 < ndim; n0 += NROWS) begin
+      int nt = (ndim - n0 > int'(NROWS)) ? NROWS : ndim - n0;
+      bus.put_word(R_G_ADDR,   I_BASE + 32'(c0 * 2));
+      bus.put_word(R_G_PITCH,  pitch_tb);
+      bus.put_word(R_G_GEOM,   {16'(h), 16'(w)});
+      bus.put_word(R_G_CHAN,   {16'(ow), 16'(C)});
+      bus.put_word(R_G_CONV,   {4'd0, 8'(taps), 4'd0, 4'd0, 4'(pad), 4'(stride), 4'(k)});
+      bus.put_word(R_G_START,  {16'(n0 / ow), 16'(n0 % ow)});
+      bus.put_word(R_W_ADDR,   W_BASE);
+      bus.put_word(R_W_STRIDE, kd);
+      bus.put_word(R_A_STRIDE, 0);
+      bus.put_word(R_S_ADDR,   0);
+      bus.put_word(R_C_ADDR,   C_BASE + 32'(n0 * 4));
+      bus.put_word(R_C_STRIDE, ndim * 4);
+      bus.put_word(R_K_LEN,    taps * C);
+      bus.put_word(R_M_LEN,    C);
+      bus.put_word(R_N_ROWS,   nt);
+      bus.put_word(R_CTRL,     32'h4000_0005 | ctrl_extra);   // start | gather | dw
+      guard = 0;
+      forever begin
+        bus.get_word(R_STATUS, st);
+        if (!(st & 32'h1)) break;
+        if (++guard > 400000) begin
+          $display("FAIL: dw job did not finish (status=0x%08x)", st);
+          errors++;
+          return;
+        end
+      end
+      bus.get_word(R_CYCLES, cyc);
+      total_cyc += cyc;
+    end
+    for (int m = 0; m < C; m++)
+      for (int n = 0; n < ndim; n++) begin
+        int oy = n / ow, ox = n % ow;
+        int expected = 0;
+        for (int ky = 0; ky < k; ky++)
+          for (int kx = 0; kx < k; kx++) begin
+            int iy = oy*stride + ky - pad, ix = ox*stride + kx - pad;
+            int e;
+            logic [31:0] wd;
+            int a;
+            if (iy < 0 || iy >= h || ix < 0 || ix >= w) continue;
+            e = (iy*w + ix)*P + c0 + m;
+            wd = memory.mem[mem_word(I_BASE) + (e >> 1)];
+            a = e[0] ? int'($signed(wd[31:16])) : int'($signed(wd[15:0]));
+            if ((ctrl_extra & 32'h2000) && a < 0) a = 0;
+            expected += a * int'(peek_w(m, 2*(ky*k + kx), kd));
+          end
+        checks++;
+        if (int'(memory.mem[mem_word(C_BASE) + m*ndim + n]) !== expected) begin
+          if (mismatches < 5)
+            $display("  FAIL m=%0d n=%0d: got %0d expected %0d", m, n,
+                     int'(memory.mem[mem_word(C_BASE) + m*ndim + n]), expected);
+          mismatches++;
+        end
+      end
+    if (mismatches) begin
+      $display("  %0d/%0d words wrong", mismatches, C * ndim);
+      errors += mismatches;
+    end else
+      $display("  ok, %0d words, %0d cycles", C * ndim, total_cyc);
+  endtask
+
   task automatic run_requant_lutint(input int ndim, input int mdim, input int relu);
     int mismatches = 0;
     logic [31:0] st;
@@ -650,6 +748,9 @@ module student_gemm_tb;
       $display("  ok, %0d outputs", kdim);
   endtask
 
+  // RQ_CLAMP for the next run_requant_epi: the upper limit, -1 = off
+  int clamp_tb = -1;
+
   task automatic run_requant_epi(input int ndim, input int mdim, input int mode);
     int mismatches = 0;
     logic [31:0] st;
@@ -658,7 +759,8 @@ module student_gemm_tb;
     longint mh = 32'h4000_0000 + ($urandom % 32'h3fff_ffff);
     int sx = 31 + ($urandom % 2), shh = 31 + ($urandom % 2);   // factors near 1/2..1
     int add = (mode != 0), relu = (mode != 1);
-    $display("--- REQUANT+%s%s N=%0d M=%0d", add ? "ADD" : "", relu ? "+RELU" : "", ndim, mdim);
+    $display("--- REQUANT+%s%s N=%0d M=%0d%s", add ? "ADD" : "", relu ? "+RELU" : "", ndim, mdim,
+             (clamp_tb >= 0) ? ", clamp" : "");
 
     for (int m = 0; m < mdim; m++) begin
       memory.mem[mem_word(P_BASE) + 3*m]     = 32'h4000_0000 + ($urandom % 32'h3fff_ffff);
@@ -686,7 +788,9 @@ module student_gemm_tb;
         bus.put_word(R_ADD_SH,   {18'd0, 6'(shh), 2'd0, 6'(sx)});
         bus.put_word(R_M_LEN,    mc);
         bus.put_word(R_N_ROWS,   nc);
+        if (clamp_tb >= 0) bus.put_word(R_RQ_CLAMP, 32'h1_0000 | clamp_tb);
         bus.put_word(R_CTRL,     32'h3 | (add ? 32'h8 : 0) | (relu ? 32'h10 : 0));
+        if (clamp_tb >= 0) bus.put_word(R_RQ_CLAMP, 0);
         guard = 0;
         forever begin
           bus.get_word(R_STATUS, st);
@@ -715,6 +819,7 @@ module student_gemm_tb;
         logic [31:0] w;
         int     got;
         if (relu && e < 0) e = 0;
+        if (clamp_tb >= 0 && e > clamp_tb) e = clamp_tb;
         w   = memory.mem[mem_word(O_BASE) + (idx >> 1)];
         got = idx[0] ? int'($signed(w[31:16])) : int'($signed(w[15:0]));
         checks++;
@@ -1605,11 +1710,14 @@ module student_gemm_tb;
   // Horizontal interpolation (CTRL.hlerp): w source pixels of C channels
   // (pixels astride_w words apart) to ow output pixels (ostride_w words
   // apart), align_corners, weights in Q8 as the driver computes them.
+  // CTRL.pmax for the next run_hlerp / run_vadd: the maximum instead
+  bit pmax_tb = 1'b0;
+
   task automatic run_hlerp(input int w, input int cdim, input int ow, input int astride_w,
                            input int ostride_w);
     int mismatches = 0;
     int x0 [1024], x1 [1024], wq [1024];
-    $display("--- HLERP w=%0d C=%0d -> %0d", w, cdim, ow);
+    $display("--- HLERP w=%0d C=%0d -> %0d%s", w, cdim, ow, pmax_tb ? ", max" : "");
     for (int p = 0; p < w; p++)
       for (int i = 0; i < astride_w; i++)
         memory.mem[mem_word(A_BASE) + p * astride_w + i] =
@@ -1639,7 +1747,7 @@ module student_gemm_tb;
     bus.put_word(R_M_LEN,    ow);
     bus.put_word(R_N_ROWS,   w);
     bus.put_word(R_S_ADDR,   32'h0);
-    bus.put_word(R_CTRL,     32'h3 | 32'h1000_0000);
+    bus.put_word(R_CTRL,     32'h3 | 32'h1000_0000 | (pmax_tb ? 32'h8000_0000 : 32'h0));
     rq_wait("hlerp");
     for (int j = 0; j < ow; j++)
       for (int c = 0; c < cdim; c++) begin
@@ -1649,7 +1757,7 @@ module student_gemm_tb;
         bw = memory.mem[mem_word(A_BASE) + x1[j] * astride_w + c / 2];
         a = c[0] ? int'($signed(aw[31:16])) : int'($signed(aw[15:0]));
         b = c[0] ? int'($signed(bw[31:16])) : int'($signed(bw[15:0]));
-        e = (a * (256 - wq[j]) + b * wq[j]) >>> 8;
+        e = pmax_tb ? ((a > b) ? a : b) : (a * (256 - wq[j]) + b * wq[j]) >>> 8;
         ow_ = memory.mem[mem_word(O_BASE) + j * ostride_w + c / 2];
         got = c[0] ? int'($signed(ow_[31:16])) : int'($signed(ow_[15:0]));
         checks++;
@@ -1679,7 +1787,8 @@ module student_gemm_tb;
     longint mx = 32'h4000_0000 + ($urandom % 32'h3fff_ffff);
     longint mh = 32'h4000_0000 + ($urandom % 32'h3fff_ffff);
     logic [31:0] am;
-    $display("--- VADD K=%0d stride=%0d words, shifts %0d, %0d", kdim, stride_words, sx, shh);
+    $display("--- VADD K=%0d stride=%0d words, shifts %0d, %0d%s", kdim, stride_words, sx, shh,
+             pmax_tb ? ", max" : "");
     for (int i = 0; i < kdim / 2 + stride_words; i++)
       memory.mem[mem_word(A_BASE) + i] = {16'($signed($urandom % 16383) - 8191),
                                           16'($signed($urandom % 16383) - 8191)};
@@ -1698,7 +1807,7 @@ module student_gemm_tb;
     bus.put_word(R_ADD_MX,   mx[31:0]);
     bus.put_word(R_ADD_MH,   mh[31:0]);
     bus.put_word(R_ADD_SH,   sx | (shh << 8));
-    bus.put_word(R_CTRL,     32'h1 | 32'h8_0000 | 32'h2000_0000);
+    bus.put_word(R_CTRL,     32'h1 | 32'h8_0000 | 32'h2000_0000 | (pmax_tb ? 32'h8000_0000 : 32'h0));
     rq_wait("vadd");
     for (int j = 0; j < kdim / 2; j++) begin
       logic [31:0] aw, bw, ow;
@@ -1713,7 +1822,8 @@ module student_gemm_tb;
         got = l ? int'($signed(ow[31:16])) : int'($signed(ow[15:0]));
         p = longint'(a) * mx; if (sx) p = p + (64'sd1 <<< (sx - 1)); p = p >>> sx; ra = int'(p[31:0]);
         p = longint'(b) * mh; if (shh) p = p + (64'sd1 <<< (shh - 1)); p = p >>> shh; rb = int'(p[31:0]);
-        e = ln_sat(longint'(ra) + longint'(rb));
+        e = pmax_tb ? ln_sat((ra > rb) ? longint'(ra) : longint'(rb))
+                    : ln_sat(longint'(ra) + longint'(rb));
         if ((e < 0 ? -e : e) > amax) amax = e < 0 ? -e : e;
         checks++;
         if (got !== e) begin
@@ -1960,6 +2070,46 @@ module student_gemm_tb;
     run_conv(9, 9, 64, 3, 1, 1, 12, 9);
     ctrl_extra = 32'h0;
     run_conv(20, 20, 32, 3, 1, 1, 8, 9);       // the same shape without reuse, for the cycles
+    // Upper limit after the ReLU (RQ_CLAMP, ReLU6): with and without add,
+    // then off again
+    clamp_tb = 500;
+    run_gemm(20, 64, 30);    run_requant_epi(20, 30, 0);
+    run_gemm(20, 64, 30);    run_requant_epi(20, 30, 2);
+    clamp_tb = -1;
+    run_gemm(20, 64, 30);    run_requant_epi(20, 30, 0);
+    // Maximum (CTRL.pmax): vadd and hlerp, as max pooling uses them
+    pmax_tb = 1'b1;
+    run_vadd(64, 40, 31, 30);
+    run_vadd(2048, 1100, 0, 0);
+    run_hlerp(72, 32, 126, 16, 16);
+    run_hlerp(128, 16, 64, 8, 8);
+    run_hlerp(2, 2048, 4, 1024, 1024);
+    pmax_tb = 1'b0;
+    run_vadd(64, 40, 31, 30);                  // and back to the sum
+    // Depthwise convolutions (CTRL.dw)
+    run_dwconv(9, 9, 16, 3, 1, 1);             // N=81, one tile
+    run_dwconv(12, 12, 32, 3, 1, 1);           // N=144: two tiles
+    run_dwconv(10, 7, 64, 3, 2, 1);            // stride 2, non-square
+    run_dwconv(11, 13, 8, 5, 1, 2);            // k=5: 25 taps, padded to 26
+    run_dwconv(8, 8, 6, 2, 1, 0);              // k=2: 4 taps, no pad tap; odd C/2
+    ctrl_extra = 32'h2000;
+    run_dwconv(12, 12, 32, 3, 1, 1);           // with ReLU on the image
+    ctrl_extra = 32'h0;
+    // a channel range of a wider image (G_PITCH)
+    pitch_tb = 40;
+    run_dwconv(9, 9, 16, 3, 1, 1);
+    run_dwconv(10, 7, 32, 3, 2, 1);
+    pitch_tb = 0;
+    run_dwconv(9, 9, 16, 3, 1, 1);             // and back to C
+    // depthwise with tap reuse (CTRL.greuse): stride 1 reuses, stride 2 not
+    ctrl_extra = 32'h800;
+    run_dwconv(12, 12, 32, 3, 1, 1);
+    run_dwconv(11, 13, 8, 5, 1, 2);
+    run_dwconv(10, 7, 64, 3, 2, 1);
+    pitch_tb = 40;
+    run_dwconv(9, 9, 16, 3, 1, 1);             // with G_PITCH
+    pitch_tb = 0;
+    ctrl_extra = 32'h0;
 
     if (x_errors) begin
       $display("X on the host A channel in %0d cycles", x_errors);

@@ -85,16 +85,19 @@ hand-written front end. The pipeline is
 PyTorch model --torch-mlir--> TOSA (MLIR text) --dav2_graph_tosa.py--> weights.bin + graph.bin
 ```
 
-TOSA from another source can be given as a text file in the same way.
-The front end needs the `torch-mlir` package (`pip install torch-mlir`;
-version 20261001 works with torch 2.14 and Python 3.14). It is not in the
-project's `.venv`. A separate environment that also sees the project's
-torch is enough.
+An ONNX model takes the same path through torch-mlir's ONNX importer. A
+model older than opset 17 is upgraded first. TOSA from another source can
+be given as a text file in the same way. The front end needs the
+`torch-mlir` and `onnx` packages (`pip install torch-mlir onnx`; torch-mlir
+20261001 works with torch 2.14 and Python 3.14). `yunet_demo.py` also needs
+`onnxruntime` and `opencv-python`. These packages are not in the project's
+`.venv`. Use a separate environment.
 
 | Order | File | Purpose | Output |
 |---|---|---|---|
-| 1.6 | `tools/dav2_graph_tosa.py` | `compile_model(model, size, out_dir)` (PyTorch module in) or `compile_tosa(text, out_dir)` (TOSA text in). Reads TOSA, folds constant operations, raises the decomposed chains (GELU, SiLU, hard-swish, ReLU6, softmax, LayerNorm, mean, attention), folds BatchNorm and per-channel affine operations into the weights, fuses residual adds, ReLU and GELU into the kernels, and tracks each activation's layout with an index map. Stops with the name of any operation it cannot map. | `<out_dir>/model.tosa.mlir`, `<out_dir>/weights.bin`, `<out_dir>/graph.bin` |
+| 1.6 | `tools/dav2_graph_tosa.py` | `compile_model(model, size, out_dir)` (PyTorch module in), `onnx_to_tosa(path, size)` (ONNX file in; the command line takes a `.onnx` file with `--size S`) or `compile_tosa(text, out_dir)` (TOSA text in). It corrects the offset of torch-mlir's nearest resize, which rounds instead of taking the floor. A model with several outputs gets one output: the outputs flattened and joined in order. Reads TOSA, folds constant operations, raises the decomposed chains (GELU, SiLU, hard-swish, ReLU6, softmax, LayerNorm, mean, attention), folds BatchNorm and per-channel affine operations into the weights, fuses residual adds, ReLU and GELU into the kernels, and tracks each activation's layout with an index map. Stops with the name of any operation it cannot map. | `<out_dir>/model.tosa.mlir`, `<out_dir>/weights.bin`, `<out_dir>/graph.bin` |
 | 1.7 | `tools/dav2_graph_test.py` | Test of 1.6 on four small models with fixed random weights: ResNet, MobileNet (with squeeze-and-excite), ViT and U-Net. For each it runs PyTorch, `dav2_host` and `dav2_host_emu`, and checks that both host builds are bit-identical and that the correlation with PyTorch is above 0.999. | `build/graph_test/<model>/` (`weights.bin`, `graph.bin`, `input.dav2img`, `ref.npy`) |
+| 1.8 | `tools/yunet_demo.py` | YuNet face detection (OpenCV Zoo, ONNX) through 1.6. Makes the BGR 0 to 255 input (scale 1/32), runs onnxruntime as the reference and the host builds (or reads a board result with `--result`), decodes the faces as OpenCV's `FaceDetectorYN` does, and draws both results side by side. `--size S` sets the input size (default 320; 128 for the camera). | `build/yunet/` or `--out` (`weights.bin`, `graph.bin`, `model.tosa.mlir`, `<image>.dav2img`, `<image>_faces.png`) |
 
 To run such a model on the board:
 
@@ -105,7 +108,18 @@ python -u src/sw/project/tools/dav2_run_fpga.py --blob build/graph_test/resnet/w
 ```
 
 The graph sets the input size and the number of outputs. An output that is
-not a square map is saved as a vector.
+not a square map is saved as a vector. The input image must fit the image
+region (1.06 MB): 3 × S × S × 2 + 4 bytes, so S is at most about 420.
+
+The steps for a new model:
+
+1. Compile it with 1.6 into `weights.bin` and `graph.bin`.
+2. Make the input as a `.dav2img`, with the model's own preprocessing.
+3. Run `dav2_host` and `dav2_host_emu` with `DAV2_GRAPH=graph.bin`. Both
+   outputs must be bit-identical and close to the original model.
+4. Run it on the board with the command above. The result must equal the
+   emulator's.
+5. Decode the raw output on the PC (boxes, classes, ...).
 
 ## Step 2. Prepare input images
 
@@ -126,8 +140,7 @@ or `--synth`.
 | Order | File | Purpose | Output |
 |---|---|---|---|
 | 3.1 | `src/design/reggen/student_gemm.hjson` | Register map of the GEMM accelerator. | input of reggen |
-| 3.2 | `src/design/reggen/student_dma.hjson` | Register map of the DMA block. | input of reggen |
-| 3.3 | `flow reggen.generate` (`flow/reggen.py`) | Generates the register files from every `.hjson`. | `build/reggen/generate/rtl/*_reg_top.sv`, `*_reg_pkg.sv`, `build/reggen/generate/include/reggen/*.h`, `build/reggen/generate/html/` |
+| 3.2 | `flow reggen.generate` (`flow/reggen.py`) | Generates the register files from every `.hjson`. | `build/reggen/generate/rtl/*_reg_top.sv`, `*_reg_pkg.sv`, `build/reggen/generate/include/reggen/*.h`, `build/reggen/generate/html/` |
 
 After this step, rebuild both `libsys` and `sw_project`. A register change
 moves the offsets of all registers after it.
@@ -142,11 +155,17 @@ decoded in the RTL. The addresses are written by hand in `dav2_camera.c`.
 | File | Purpose |
 |---|---|
 | `src/rtl/student/student.sv` | Top of the student area. It decodes the fast bus window (`0x2000_0000` DMA, `0x2001_0000` GEMM, `0x2002_0000` HDMI) and connects the blocks to the pins. |
-| `src/rtl/student/student_gemm.sv` | The accelerator. It runs int8 GEMM, the lookup tables (GELU), LayerNorm, the softmax normalisation, the interpolation and the residual add. It reads weights from DDR3 and activations from on-chip RAM. |
-| `src/rtl/student/student_dma.sv` | DMA block. |
+| `src/rtl/student/student_gemm.sv` | The accelerator. It runs int8 GEMM, convolution with the A tile gathered from the image (`CTRL.gather`), depthwise convolution (`CTRL.dw`), the lookup tables (GELU), LayerNorm, the softmax normalisation, the interpolation, the residual add and a vector add (VADD). With `CTRL.pmax`, VADD and the horizontal interpolation (HLERP) take the maximum instead; max pooling uses both. It reads weights from DDR3 and activations from on-chip RAM. The file holds the ports, the registers and the bus side. The units are in the `student_gemm_*.svh` files below. They are not modules. They are text included inside the module, so they share all its signals. |
+| `src/rtl/student/student_gemm_core.svh` | Included by `student_gemm.sv`. The A tile RAM, the A load, the MAC array, the drain and the control state machine. |
+| `src/rtl/student/student_gemm_gather.svh` | Included by `student_gemm.sv`. The gather walker that builds the A tile for a convolution. |
+| `src/rtl/student/student_gemm_requant.svh` | Included by `student_gemm.sv`. The requantisation job. |
+| `src/rtl/student/student_gemm_layernorm.svh` | Included by `student_gemm.sv`. The LayerNorm job. |
+| `src/rtl/student/student_gemm_range.svh` | Included by `student_gemm.sv`. The range table and the parameter unit. |
+| `src/rtl/student/student_gemm_interp.svh` | Included by `student_gemm.sv`. The horizontal interpolation. |
+| `src/rtl/student/student_gemm_vadd.svh` | Included by `student_gemm.sv`. The vector add. |
 | `src/rtl/student/student_tlul_mux.sv`, `student_tl_rsp_hold.sv`, `student_tl_watch.sv` | TL-UL bus helpers for the student area. |
-| `src/rtl/student/student_irq_ctrl.sv`, `student_rlight.sv` | Interrupt controller and LED demo. |
-| `src/rtl/student/student_hdmi.sv` | HDMI camera input and monitor output. It captures a 126 × 126 picture and shows the depth map next to the camera picture. |
+| `src/rtl/student/student_irq_ctrl.sv` | Interrupt controller. |
+| `src/rtl/student/student_hdmi.sv` | HDMI camera input and monitor output. It captures a 126 × 126 picture (every 5th pixel of the 630 × 630 square at column 325, row 45, the centre of a 720p frame) and shows a 126 × 126 byte picture through a colour map next to the camera picture. The output uses the input's pixel clock, so there is no output without an input. |
 | `src/rtl/student/student_tmds_rx.sv` | One HDMI input lane. It does the deserialising, the bit alignment and the TMDS decoding. |
 | `src/rtl/student/student_tmds_tx.sv` | One HDMI output lane. It does the TMDS encoding and the serialising. |
 | `src/rtl/student/student_edid.sv` | EDID memory and I2C slave. It tells the video source that the display accepts 1280 × 720 at 60 Hz. |
@@ -155,11 +174,13 @@ decoded in the RTL. The addresses are written by hand in `dav2_camera.c`.
 ### Testbenches
 
 Each testbench runs with `flow <name>.sim_rtl_xsim`. All testbenches are
-listed in `flow/__init__.py`.
+listed in `flow/__init__.py`. For a module testbench this target opens the
+XSim GUI. To run it without the GUI, let the target compile, close the GUI,
+then run `xsim simk -R` in `build/<name>/sim_rtl_xsim/`.
 
 | File | What it tests |
 |---|---|
-| `src/tb/student_gemm_tb.sv` | the accelerator jobs against expected results |
+| `src/tb/student_gemm_tb.sv` | the accelerator jobs against expected results, including the depthwise (`CTRL.dw`) and maximum (`CTRL.pmax`) modes |
 | `src/tb/student_gemm_soc_tb.sv`, `student_gemm_ddr_tb.sv`, `student_gemm_ddrpath_tb.sv`, `student_gemm_droprsp_tb.sv` | the accelerator in the SoC and on the DDR3 path |
 | `src/tb/student_hdmi_tb.sv` | the HDMI block with a small simulated camera |
 | `src/tb/system_tb.sv` | the whole SoC (`systb_project`) |
@@ -186,21 +207,21 @@ After steps 4.1 to 4.3, check the warnings in these reports:
 
 | File | Purpose |
 |---|---|
-| `src/sw/project/main.c` | Program entry. It runs the self-tests, starts DDR3, waits for the weights, and then serves frames from the host or from the HDMI camera. It holds the memory map. |
+| `src/sw/project/main.c` | Program entry. It runs the self-tests, starts DDR3, waits for the weights, and then serves frames from the host or from the HDMI camera. It holds the memory map. In camera mode it shows the depth map, or, when `dav2_cam_faces` is set, the faces a YuNet graph finds. |
 | `src/sw/project/dav2.h` | Common header: numeric format, blob format, function list. |
 | `src/sw/project/dav2_blob_config.h` | (generated in step 1) model size constants. |
 | `src/sw/project/dav2_blob.c` | Reads the weight blob in DDR3. It checks the header and finds tensors by name. |
 | `src/sw/project/dav2_engine.c` | The forward pass: patch embedding, 12 transformer blocks, and the DPT head. It calls the kernels in `dav2_ops.c`. |
-| `src/sw/project/dav2_graph.c`, `dav2_graph.h` | Graph interpreter. It runs the operations of a graph file with the kernels of `dav2_ops.c` and `dav2_ops_ext.c`. Each kernel of `dav2_ops.c` uses the accelerator if it can and the CPU otherwise. `main.c` uses it when the runner loaded a graph to `0x81D0_0000`. |
-| `src/sw/project/dav2_ops_ext.c` | Kernels for general models, CPU only and integer only: elementwise functions (sigmoid, SiLU, tanh, hard-sigmoid, hard-swish, ReLU6), grouped and depthwise convolution, slices, concatenation, softmax, constant tensors, multi-head attention, and elementwise add, sub and mul with broadcasting. |
-| `src/sw/project/dav2_ops.c` | The kernels: arena allocator, fixed-point helpers, GEMM, LayerNorm, GELU, attention, residual add and resampling. |
+| `src/sw/project/dav2_graph.c`, `dav2_graph.h` | Graph interpreter. It runs the operations of a graph file with the kernels of `dav2_ops.c` and `dav2_ops_ext.c`. Each kernel uses the accelerator if it can and the CPU otherwise. `main.c` uses it when the runner loaded a graph to `0x81D0_0000`. After each frame it prints the cycles per operation type. |
+| `src/sw/project/dav2_ops_ext.c` | Kernels for general models, integer only: elementwise functions (sigmoid, SiLU, tanh, hard-sigmoid, hard-swish, ReLU6), grouped and depthwise convolution, slices, concatenation, softmax, constant tensors, multi-head attention, and elementwise add, sub and mul with broadcasting. A depthwise convolution and a row concatenation run on the block; the others on the CPU. |
+| `src/sw/project/dav2_ops.c` | The kernels: arena allocator, fixed-point helpers, GEMM, convolution (an input with a channel count that is not a multiple of 4 is padded for the gather job), LayerNorm, GELU, attention, residual add, max pooling and resampling. |
 | `src/sw/project/dav2_accel.c`, `dav2_accel.h` | Driver of `student_gemm`. It splits each operation into accelerator jobs. Without the block, or with the CPU-only flag, it falls back to the CPU kernels with the same result. |
 | `src/sw/project/dav2_xf.h` | Real numbers as integer pairs (m, sh), because the core has no FPU. |
 | `src/sw/project/dav2_gelu_phi.h` | (generated in step 1.5) GELU table. |
 | `src/sw/project/dav2_selftest.c` | Small kernel self-test. Its checksum must match the host build. |
-| `src/sw/project/dav2_camera.c`, `dav2_camera.h` | Driver of `student_hdmi`. It captures a picture, converts it to the engine's input, and writes the depth map to the monitor. |
+| `src/sw/project/dav2_camera.c`, `dav2_camera.h` | Driver of `student_hdmi`. It captures a picture, converts it to the engine's input, and writes the depth map to the monitor. For face detection it converts the picture to YuNet's input (BGR, 0 to 255, padded to the graph's input size), decodes the faces, and draws the boxes and landmarks on the picture. |
 | `src/sw/project/dav2_floatprof.c`, `build_flags.txt` | Optional counter of software float calls. It is off by default. `build_flags.txt` switches it on. |
-| `src/sw/link.ld` | Linker script. It sets the program start and the stack tops in on-chip RAM. |
+| `src/sw/link.ld` | Linker script. It sets the program start and the stack tops in on-chip RAM. The main stack ends at `0x3EC00`, the interrupt stack at `0x3F000`. The program's `.bss` ends near `0x3CCC0`, so the main stack has about 8 kB; the deepest call path needs about 6 kB. Check `riscv-none-elf-size -A sw.elf` after the program grows. |
 
 ### Build order
 
@@ -233,7 +254,7 @@ output must also be identical to them.
 | Order | File | Purpose | Output |
 |---|---|---|---|
 | 7.1 | `src/design/openocd/fpga.cfg` | OpenOCD configuration for the JTAG link. | |
-| 7.2 | `tools/dav2_run_fpga.py` | Starts OpenOCD and loads `sw.elf`. Writes `dav2_weights.bin` to `0x8000_0000` (about 1.5 min). For each image, it writes the `.dav2img` data to `0x81E0_0000`, starts the frame, and reads the result from `0x81F1_0000`. `--camera` starts the HDMI camera loop. `--graph FILE` loads a graph file. `--cpu-only` switches the accelerator off. | **`build/dav2/fpga_depth.npy`** (generated), one file per image with a suffix when there are several |
+| 7.2 | `tools/dav2_run_fpga.py` | Starts OpenOCD and loads `sw.elf`. Writes the weights (`--blob`, default `dav2_weights.bin`) to `0x8000_0000` (about 1 min for 25 MB). For each image, it writes the `.dav2img` data to `0x81E0_0000`, starts the frame, and reads the result from `0x81F1_0000`. `--camera` starts the HDMI camera loop. `--faces PCT` with `--camera` and a YuNet graph shows the detected faces (score threshold PCT %). `--graph FILE` loads a graph file. `--cpu-only` switches the accelerator off. Files are padded to whole 32-bit words, because OpenOCD's `load_image` drops a last partial word. | **`build/dav2/fpga_depth.npy`** (generated), one file per image with a suffix when there are several |
 
 Example:
 
@@ -243,6 +264,16 @@ python -u src/sw/project/tools/dav2_run_fpga.py --image photo.jpg --synth road
 
 - **`fpga_depth.npy`** (generated): the depth map from the board, as a
   126 × 126 float32 array.
+
+The FPGA loses its configuration at every power cycle. Run
+`flow rvlab_fpga_top.program` again before the runner after a power cycle.
+
+Face detection on the camera:
+
+```
+python -u src/sw/project/tools/dav2_run_fpga.py --blob build/yunet128/weights.bin \
+    --graph build/yunet128/graph.bin --camera --faces 60
+```
 
 ## Step 8. Analysis (optional)
 
@@ -261,6 +292,8 @@ PyTorch result side by side.
 | Change | Files |
 |---|---|
 | new weights, same model structure | step 1 only, then rebuild `sw_project` (new `dav2_blob_config.h`) |
-| new input size | `export_dav2.py --size`, then `sw_project`. For the camera, also `CAP_N` in `student_hdmi.sv` and a new bitstream. |
-| new model structure | `export_dav2.py`, `dav2_blob_int.py`, `dav2_engine.c`, and new kernels in `dav2_ops.c` if needed |
-| new accelerator operation | `student_gemm.hjson`, `student_gemm.sv`, `dav2_accel.c`, `host/accel_emu.c`, `student_gemm_tb.sv` |
+| new input size | `export_dav2.py --size`, then `sw_project`. For the camera, also `CAP_N` in `student_hdmi.sv` and a new bitstream. The capture RAM's bus window allows at most 128 × 128. |
+| new structure of the fixed DAv2 engine | `export_dav2.py`, `dav2_blob_int.py`, `dav2_engine.c`, and new kernels in `dav2_ops.c` if needed |
+| another model (ONNX or PyTorch) | no source change: `dav2_graph_tosa.py`, then the runner with `--blob` and `--graph`. An unsupported operation needs a new graph operation in `dav2_graph.py`, `dav2_graph.h`, `dav2_graph.c` and a kernel in `dav2_ops_ext.c`, plus its mapping in `dav2_graph_tosa.py`. |
+| another model on the camera | its preprocessing and its display in `dav2_camera.c`, and the selection in `main.c` (as for the faces) |
+| new accelerator operation | `student_gemm.hjson`, `student_gemm.sv` and the matching `student_gemm_*.svh`, `dav2_accel.c` (driver and a self-test), `host/accel_emu.c`, `student_gemm_tb.sv` |

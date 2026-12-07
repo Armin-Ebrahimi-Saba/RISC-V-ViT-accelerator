@@ -62,6 +62,34 @@ int dav2_accel_qgemm(const dav2_tensor_t *a, const dav2_qw_t *wt, int32_t *acc,
 int dav2_accel_conv(const int16_t *img, int h, int w, int C, int k, int stride,
                     int pad, const int8_t *wt, int M, int32_t *acc,
                     dav2_accel_stats_t *st);
+/* Depthwise convolution on the block (CTRL.dw): acc[m][n], m < C channels,
+ * n < oh*ow pixels. wt: C rows of dav2_accel_dw_row_bytes(k) bytes, tap j
+ * of channel m at byte 2j, all other bytes 0. stats (or 0): for each
+ * 128-pixel tile t, {max, min} of channel m at stats[2 (t C + m)]. Returns 0
+ * if it did not run. */
+int dav2_accel_dw_row_bytes(int k);
+/* 2 x 2 max pooling, stride 2, no padding, on NHWC int16 (CTRL.pmax);
+ * out is (h / 2) x (w / 2) x C. Needs C even and w C a multiple of 4.
+ * Returns 1 when done, 0 when declined. */
+int dav2_accel_maxpool2(const int16_t *in, int h, int w, int C, int16_t *out);
+/* rows per tile: CAPS.NROWS (16 without the block) */
+int dav2_accel_rows(void);
+int dav2_accel_dwconv(const int16_t *img, int h, int w, int C, int k, int stride,
+                      int pad, const int8_t *wt, int32_t *acc, int32_t *stats, int pitch);
+/* pitch (G_PITCH): channels per pixel in memory when img points into a
+ * wider image (a channel group); 0 = C. Declined (0) when the block lacks it. */
+/* dav2_accel_dwconv with the statistics of tile t at stats + 2 t stats_rows
+ * (stats_rows >= C, so a group's rows sit in a wider table), and with
+ * cr_base >= 0 the result in the result RAM at word cr_base + m N + n
+ * instead of acc (CTRL.onchip) */
+int dav2_accel_dwconv_ex(const int16_t *img, int h, int w, int C, int k, int stride,
+                         int pad, const int8_t *wt, int32_t *acc, int32_t *stats, int pitch,
+                         int stats_rows, long cr_base);
+int dav2_accel_gpitch_ok(void);
+/* the following convolution jobs (dav2_accel_conv*) read the image with
+ * this many channels per pixel (G_PITCH): img points at the first channel
+ * of a range of a wider image; 0 = the image has exactly C channels */
+void dav2_accel_conv_pitch(int pitch);
 
 /* Requantisation job: out[n][m] = sat14((acc[m][n]*mult + 2^(sh-1)) >> sh + bias)
  * with params[3m] = mult, [3m+1] = shift, [3m+2] = bias. M must be even.
@@ -158,6 +186,9 @@ typedef struct {
     int            nparam;
     /* CTRL.sat16: saturate at +-32767 (not with lut or add) */
     int            sat16;
+    /* RQ_CLAMP: out = min(out, clamp_hi) after the ReLU (ReLU6 with relu) */
+    int            clamp;
+    int32_t        clamp_hi;
 } dav2_rq_epi_t;
 /* A GEMM whose int32 result stays in the block's result RAM (CTRL.onchip,
  * CAPS bit 28): N <= CAPS.NROWS, N*M <= DAV2_ACCEL_CR_WORDS. Only the row

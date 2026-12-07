@@ -178,9 +178,10 @@ enum {
  * through a 257-point table with linear interpolation */
 void dav2_unary(const dav2_tensor_t *in, int fn, dav2_tensor_t *out);
 /* grouped convolution (depthwise: groups = channels); weight rows
- * (ky, kx, ci) over the group's cin / groups channels */
+ * (ky, kx, ci) over the group's cin / groups channels; relu: max(out, 0) */
 void dav2_conv_grouped(const dav2_tensor_t *in, int h, int w, const dav2_qw_t *wt,
-                       int k, int stride, int pad, int groups, dav2_tensor_t *out);
+                       int k, int stride, int pad, int groups, int relu,
+                       dav2_tensor_t *out);
 /* rows (axis 0) or channels (axis 1) start .. start + len - 1 */
 void dav2_slice(const dav2_tensor_t *in, int axis, int start, int len, dav2_tensor_t *out);
 /* [a, b] along rows (axis 0) or channels (axis 1), one common scale */
@@ -207,6 +208,9 @@ void dav2_copy_relu(dav2_tensor_t *dst, const dav2_tensor_t *src);
 void dav2_gelu(dav2_tensor_t *t);
 
 /* NHWC bilinear resize with align_corners=true, matching F.interpolate. */
+/* 1: the next interpolations use align_corners=false (half-pixel centres),
+ * 0: align_corners=true, the default */
+extern int dav2_interp_half;
 void dav2_interpolate(const dav2_tensor_t *in, int h, int w,
                       int oh, int ow, dav2_tensor_t *out);
 
@@ -308,6 +312,18 @@ void dav2_conv2d_into(const dav2_tensor_t *in, int h, int w,
                       const dav2_qw_t *wt, int k, int stride, int pad,
                       const dav2_tensor_t *res, int relu, int in_relu,
                       dav2_tensor_t *out);
+
+/* Depthwise convolution (weights k*k per channel) through the GEMM path:
+ * the product on the block (CTRL.dw) or the CPU, then the same range,
+ * parameters and requantisation as dav2_conv2d_into; relu 2 is ReLU6 */
+void dav2_dwconv_into(const dav2_tensor_t *in, int h, int w, const dav2_qw_t *wt,
+                      int k, int stride, int pad, int relu, dav2_tensor_t *out);
+/* dav2_conv2d_into on channels c0 .. c0 + nc - 1 of in: on the block it
+ * reads the range out of in (G_PITCH), otherwise from a copy */
+void dav2_conv2d_range(const dav2_tensor_t *in, int c0, int nc, int h, int w,
+                       const dav2_qw_t *wt, int k, int stride, int pad,
+                       const dav2_tensor_t *res, int relu, int in_relu,
+                       dav2_tensor_t *out);
 
 /* Non-overlapping transposed convolution (kernel == stride). */
 dav2_tensor_t dav2_conv_transpose(const dav2_tensor_t *in, int h, int w,

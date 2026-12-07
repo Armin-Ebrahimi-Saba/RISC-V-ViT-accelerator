@@ -604,7 +604,7 @@ cost fell from ~160 s to ~94 s, all of it inference.
    Add one plus a driver and the board runs standalone after the one-time
    weight load; 95 kB at 3 Mbaud is under a second.
 3. *OV7670 on a Pmod* — ~€5, moderate RTL, the classic student project,
-   writing pixels to DDR3 through the existing `student_dma`.
+   writing pixels to DDR3 through a new bus master.
 4. *HDMI in* — pins exist, but TMDS decode plus 1080p→126 downscale is a
    large job. USB webcam is not viable: the board's USB is HID-only.
 

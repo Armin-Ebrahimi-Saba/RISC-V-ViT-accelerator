@@ -72,7 +72,9 @@ typedef struct {
 /* operation codes */
 enum {
     DAV2_OP_CONV = 1,     /* in0 (h x w), weight w0, k, stride, pad;
-                             p[5] relu out, p[6] relu in, in1 residual */
+                             p[5] relu out (2: ReLU6), p[6] relu in, in1
+                             residual; p[7] if not 0: only channels c0 ..
+                             c0 + nc - 1 of in0, p[7] = c0 | nc << 16 */
     DAV2_OP_CONV_T,       /* transposed convolution, k = stride */
     DAV2_OP_LINEAR,       /* out = in0 W0^T, by p[0]: */
     DAV2_OP_EMBED,        /* tokens = [cls; patches] + pos: w0 cls, w1 pos */
@@ -84,14 +86,16 @@ enum {
     DAV2_OP_ADD,          /* out = in0 + in1; p[0] 1: as a producer for the
                              next operations, p[1] rows per step */
     DAV2_OP_INTERP,       /* bilinear in0 (h x w) -> out (oh x ow);
-                             p[4] 1: as a producer */
+                             p[4] 1: as a producer;
+                             p[5] 1: align_corners=false */
     DAV2_OP_SYNC,         /* p[0] bit 0: complete the producer,
                              bit 1: complete the background work */
     DAV2_OP_POOL,         /* p[0] DAV2_POOL_*; MAX: in0 (p[1] h x p[2] w),
                              k p[3], stride p[4], pad p[5] */
     DAV2_OP_UNARY,        /* out = f(in0), p[0] DAV2_UN_* (dav2.h) */
     DAV2_OP_CONV_G,       /* grouped convolution: in0 (p[0] h x p[1] w), w0,
-                             k p[2], stride p[3], pad p[4], groups p[5] */
+                             k p[2], stride p[3], pad p[4], groups p[5],
+                             p[6] 1: ReLU on the output */
     DAV2_OP_SLICE,        /* axis p[0] (0 rows, 1 channels), start p[1], len p[2] */
     DAV2_OP_CONCAT,       /* out = [in0, in1] along axis p[0] */
     DAV2_OP_SOFTMAX,      /* softmax of each row of in0 */

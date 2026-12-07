@@ -11,8 +11,8 @@
 //
 // Checks:
 //   1. All three lanes lock, and the measured size is 64 x 40.
-//   2. The output (stage E, before the serialisers) shows the previous
-//      line's input in the camera panel.
+//   2. The output (stage E, before the serialisers) shows the input only
+//      inside the capture square, with a white frame, and black elsewhere.
 //   3. A capture returns the expected 8x8 pixels over the bus.
 //   4. A depth map written over the bus appears in the depth panel through
 //      the colour map.
@@ -23,7 +23,7 @@ module student_hdmi_tb;
 
   localparam int HA = 64, HT = 84, VA = 40, VT = 46;
   localparam int CAP_N = 8, CAP_STEP = 2, CAP_X0 = 20, CAP_Y0 = 4;
-  localparam int LEFT_X0 = 16, LEFT_W = 32, DEP_X0 = 32, DEP_Y0 = 4;
+  localparam int DEP_STEP = 1, DEP_X0 = HA - CAP_N * DEP_STEP, DEP_Y0 = 0;
 
   // --------------------------------------------------------------- clocks
 
@@ -97,8 +97,7 @@ module student_hdmi_tb;
     .CAP_STEP   (CAP_STEP),
     .CAP_X0     (CAP_X0),
     .CAP_Y0     (CAP_Y0),
-    .LEFT_X0    (LEFT_X0),
-    .LEFT_W     (LEFT_W),
+    .DEP_STEP   (DEP_STEP),
     .DEP_X0     (DEP_X0),
     .DEP_Y0     (DEP_Y0),
     .MEAS_CYCLES(256),
@@ -128,9 +127,10 @@ module student_hdmi_tb;
 
   // ------------------------------------------------------- output checker
   //
-  // Stage E of the DUT, with its own x/y count. In the camera panel, output
-  // pixel (x, y) must equal input pixel (x + LEFT_X0, y - 1), except on the
-  // white frame. In the depth panel, it must equal CMAP[depth].
+  // Stage E of the DUT, with its own x/y count. Inside the capture square,
+  // output pixel (x, y) must equal input pixel (x, y). On the white frame it
+  // must be white, and elsewhere black. In the depth panel (top right, drawn
+  // on top) it must equal CMAP[depth].
 
   int errors = 0;
   int ox = 0, oy = -1;
@@ -140,9 +140,14 @@ module student_hdmi_tb;
   logic [7:0] depth_ref [CAP_N * CAP_N];
 
   function automatic logic on_frame(input int x, input int y);
-    int fx0 = CAP_X0 - LEFT_X0, span = CAP_N * CAP_STEP;
+    int fx0 = CAP_X0, span = CAP_N * CAP_STEP;
     return ((x == fx0 - 1 || x == fx0 + span) && y >= CAP_Y0 - 1 && y <= CAP_Y0 + span)
         || ((y == CAP_Y0 - 1 || y == CAP_Y0 + span) && x >= fx0 - 1 && x <= fx0 + span);
+  endfunction
+
+  function automatic logic in_dep(input int x, input int y);
+    return x >= DEP_X0 && x < DEP_X0 + CAP_N * DEP_STEP
+        && y >= DEP_Y0 && y < DEP_Y0 + CAP_N * DEP_STEP;
   endfunction
 
   always @(posedge dut.clk_pix) begin
@@ -155,19 +160,26 @@ module student_hdmi_tb;
       if (!ode_p) opend <= 1'b0;
       ox <= x;
       oy <= y;
-      if (check_left && x < LEFT_W && y > 0 && !on_frame(x, y)) begin
+      if (check_left && !in_dep(x, y)) begin
+        logic [23:0] want;
+        if (on_frame(x, y))
+          want = 24'hFFFFFF;
+        else if (x >= CAP_X0 && x < CAP_X0 + CAP_N * CAP_STEP
+                 && y >= CAP_Y0 && y < CAP_Y0 + CAP_N * CAP_STEP)
+          want = pixel(x, y);
+        else
+          want = 24'h000000;
         n_left++;
-        if (dut.e_rgb !== pixel(x + LEFT_X0, y - 1)) begin
+        if (dut.e_rgb !== want) begin
           errors++;
           if (errors < 10)
-            $display("ERROR left panel (%0d,%0d): got %06x want %06x",
-                     x, y, dut.e_rgb, pixel(x + LEFT_X0, y - 1));
+            $display("ERROR camera area (%0d,%0d): got %06x want %06x",
+                     x, y, dut.e_rgb, want);
         end
       end
-      if (check_depth && x >= DEP_X0 && x < DEP_X0 + CAP_N * CAP_STEP
-          && y >= DEP_Y0 && y < DEP_Y0 + CAP_N * CAP_STEP) begin
+      if (check_depth && in_dep(x, y)) begin
         logic [23:0] want;
-        want = dut.CMAP[depth_ref[((y - DEP_Y0) / CAP_STEP) * CAP_N + (x - DEP_X0) / CAP_STEP]];
+        want = dut.CMAP[depth_ref[((y - DEP_Y0) / DEP_STEP) * CAP_N + (x - DEP_X0) / DEP_STEP]];
         n_depth++;
         if (dut.e_rgb !== want) begin
           errors++;

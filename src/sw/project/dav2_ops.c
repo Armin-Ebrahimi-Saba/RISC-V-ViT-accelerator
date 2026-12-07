@@ -732,13 +732,17 @@ void dav2_producer_complete(void)
 
 /* A convolution's geometry, for a GEMM whose A matrix is the im2col of an
  * image rather than a tensor in memory. */
-typedef struct { int h, w, k, stride, pad, in_relu; } conv_desc_t;
+/* dw: a depthwise convolution (weights k*k per channel, M = C) */
+typedef struct { int h, w, k, stride, pad, in_relu, dw; } conv_desc_t;
 
 static void qgemm_impl(const dav2_tensor_t *a, const conv_desc_t *cv,
                        const dav2_qw_t *wt, const dav2_tensor_t *res, int relu,
                        int gelu, dav2_tensor_t *out);
 static int16_t *gelu_table(dav2_xf_t in_scale, dav2_xf_t *out_scale_ret, int packed);
 static int qgemm_no_onchip;             /* set while redoing a GEMM on the CPU */
+/* dav2_conv2d_range: the input is a view of channels of a wider tensor
+ * with this many channels per pixel; the CPU paths copy it first */
+static int conv_view_pitch;
 /* dav2_qgemm_colext: each output column's largest and smallest value */
 static int16_t *g_cext_max, *g_cext_min;
 
@@ -821,11 +825,133 @@ static void qgemm_exps(const dav2_qw_t *wt, int *es_out, int *eb_out)
     *eb_out = eb;
 }
 
+/* A depthwise convolution's product acc[m][n] (M = C channels) on the
+ * block: the depthwise job (CTRL.dw), a wide layer in channel groups that
+ * the block reads out of the whole image (G_PITCH), the tiles' row
+ * extremes into st in qgemm_impl's layout, and the result in the result
+ * RAM when *use_onchip and it fits (else in acc). 0: declined. */
+static int dw_product(const dav2_tensor_t *a, const conv_desc_t *cv, const dav2_qw_t *wt,
+                      int N, int32_t *acc, dav2_accel_stats_t *st, int *use_onchip)
+{
+    const int C = a->c, k = cv->k, taps = k * k, cg = (2048 / taps) & ~3;
+    /* The block needs C to be a multiple of 4 (K = taps * C, a multiple
+     * of 4). Other channel counts are padded with zero channels to Cp: a
+     * copy of the image with Cp channels, zero weight rows and Cp rows of
+     * result and statistics. Only rows 0..C-1 are used afterwards. */
+    const int Cp = (C + 3) & ~3;
+    if (cv->in_relu || conv_view_pitch || C < 1 || cg < 4 || wt->m != C || wt->k != taps)
+        return 0;
+    if (Cp != C && Cp > cg)                 /* padding only for a single group */
+        return 0;
+    if (Cp > cg && !dav2_accel_gpitch_ok())
+        return 0;
+    const int wrow = dav2_accel_dw_row_bytes(k);
+    const int tiles = (N + dav2_accel_rows() - 1) / dav2_accel_rows();
+    int8_t *wd = (int8_t *)dav2_arena_alloc((size_t)Cp * wrow);
+    int32_t *sv = (int32_t *)dav2_arena_alloc((size_t)tiles * Cp * 2 * sizeof(int32_t));
+    if (!wd || !sv)
+        return 0;
+    memset(wd, 0, (size_t)Cp * wrow);
+    for (int m = 0; m < C; m++)
+        for (int j = 0; j < taps; j++)
+            wd[(size_t)m * wrow + 2 * j] = wt->w[(size_t)m * wt->k + j];
+    const int16_t *img = a->v;
+    int32_t *accp = acc;                    /* Cp rows of N when padded */
+    if (Cp != C) {
+        const size_t px = (size_t)cv->h * cv->w;
+        int16_t *ip = (int16_t *)dav2_arena_alloc(px * Cp * sizeof(int16_t));
+        if (!ip)
+            return 0;
+        for (size_t p = 0; p < px; p++) {
+            memcpy(ip + p * Cp, a->v + p * C, (size_t)C * sizeof(int16_t));
+            memset(ip + p * Cp + C, 0, (size_t)(Cp - C) * sizeof(int16_t));
+        }
+        img = ip;
+        accp = 0;                           /* allocated only if off chip */
+    }
+    for (int onchip = *use_onchip; onchip >= 0; onchip--) {
+        if (!onchip && !accp) {
+            accp = (int32_t *)dav2_arena_alloc((size_t)Cp * N * sizeof(int32_t));
+            if (!accp)
+                return 0;
+        }
+        int ok = 1;
+        for (int c0 = 0; ok && c0 < Cp; c0 += cg) {
+            const int nc = Cp - c0 < cg ? Cp - c0 : cg;
+            const int grp = Cp > cg;
+            ok = dav2_accel_dwconv_ex(img + (grp ? c0 : 0), cv->h, cv->w, nc, k, cv->stride,
+                                      cv->pad, wd + (size_t)c0 * wrow,
+                                      onchip ? 0 : accp + (size_t)c0 * N, sv + (size_t)c0 * 2,
+                                      grp ? Cp : 0, Cp, onchip ? (long)c0 * N : -1);
+        }
+        if (ok) {
+            if (Cp != C) {
+                /* rows 0..C-1 to the caller's layout: acc with C rows, and
+                 * the statistics with C rows per tile */
+                if (!onchip)
+                    memcpy(acc, accp, (size_t)C * N * sizeof(int32_t));
+                for (int t = 0; t < tiles; t++)
+                    memmove(sv + (size_t)t * C * 2, sv + (size_t)t * Cp * 2,
+                            (size_t)C * 2 * sizeof(int32_t));
+            }
+            *use_onchip = onchip;
+            st->v = sv;
+            st->tiles = tiles;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The same product on the CPU, with zero padding */
+static void dw_cpu(const dav2_tensor_t *a, const conv_desc_t *cv, const dav2_qw_t *wt,
+                   int N, int32_t *acc)
+{
+    const int C = a->c, k = cv->k, h = cv->h, w = cv->w;
+    const int ow = (w + 2 * cv->pad - k) / cv->stride + 1;
+    for (int m = 0; m < C; m++) {
+        const int8_t *wr = wt->w + (size_t)m * wt->k;
+        int32_t *ar = acc + (size_t)m * N;
+        for (int p = 0; p < N; p++) {
+            const int oy = p / ow, ox = p % ow;
+            int32_t s = 0;
+            for (int ky = 0; ky < k; ky++) {
+                const int y = oy * cv->stride - cv->pad + ky;
+                if (y < 0 || y >= h) continue;
+                for (int kx = 0; kx < k; kx++) {
+                    const int x = ox * cv->stride - cv->pad + kx;
+                    if (x < 0 || x >= w) continue;
+                    s += (int32_t)a->v[((size_t)y * w + x) * C + m] * wr[ky * k + kx];
+                }
+            }
+            ar[p] = s;
+        }
+    }
+}
+
+/* relu == 2 (ReLU6): the largest output value, round(6 / scale), as
+ * DAV2_UN_RELU6 computes it */
+static int32_t relu6_top(dav2_xf_t scale)
+{
+    const int64_t q6 = xf_round(xf_div(xf_from_int(6), scale), 0);
+    return q6 > DAV2_ACT_QMAX ? DAV2_ACT_QMAX : (int32_t)q6;
+}
+
+/* per frame, printed by dav2_graph.c: GEMMs, with the result RAM, with
+ * dpar, with the requantisation on the block; output values through DDR3;
+ * cycles in the hardware path (MAC and range, requantisation) and on the
+ * CPU path */
+uint64_t dav2_cv_prof[8];
+
+/* set by qgemm_impl_core when the requantisation job applied the ReLU6
+ * limit (RQ_CLAMP) to the whole output */
+static int relu6_hw;
+
 /* a is the input image when cv is set: N = output pixels, K = k*k*C.
- * res, relu: the epilogue, see dav2_qgemm_ex. */
-static void qgemm_impl(const dav2_tensor_t *a, const conv_desc_t *cv,
-                       const dav2_qw_t *wt, const dav2_tensor_t *res, int relu,
-                       int gelu, dav2_tensor_t *out)
+ * res, relu: the epilogue, see dav2_qgemm_ex; relu == 2 is ReLU6. */
+static void qgemm_impl_core(const dav2_tensor_t *a, const conv_desc_t *cv,
+                            const dav2_qw_t *wt, const dav2_tensor_t *res, int relu,
+                            int gelu, dav2_tensor_t *out)
 {
     /* out->rst on entry asks for the output's row ranges (filled only when
      * the requantisation job reports them); otherwise they are unknown */
@@ -836,7 +962,7 @@ static void qgemm_impl(const dav2_tensor_t *a, const conv_desc_t *cv,
     const int N = cv ? ((cv->h + 2 * cv->pad - cv->k) / cv->stride + 1)
                      * ((cv->w + 2 * cv->pad - cv->k) / cv->stride + 1)
                      : a->n;
-    const int K = cv ? cv->k * cv->k * a->c : a->c;
+    const int K = cv ? cv->k * cv->k * (cv->dw ? 1 : a->c) : a->c;
 #ifdef DAV2_TRACE
     dav2_mac_count += (double)N * (double)K * (double)M;
     dav2_elem_count += (double)N * (double)M;
@@ -901,7 +1027,9 @@ static void qgemm_impl(const dav2_tensor_t *a, const conv_desc_t *cv,
     dav2_xf_t beta = xf_recip(a_scale);
     beta.sh += eb - es;
     const int b_fast = beta.sh >= 0 && beta.sh <= 31;
-    const int rng_try = dav2_accel_rng_ok() && b_fast && M <= 2048;
+    /* (not for a depthwise convolution: its channel groups would each
+     * start the range unit's table at row 0) */
+    const int rng_try = dav2_accel_rng_ok() && b_fast && M <= 2048 && !(cv && cv->dw);
     dav2_accel_rng_t rcfg = { wt->s, wt->b, es, wt->b ? eb : 0, beta.m, beta.sh };
 #define RNG_ARM() do { if (rng_try) dav2_accel_rng_next(&rcfg); } while (0)
     /* a convolution's tiles all drain into the result RAM (C_ADDR = n0) */
@@ -909,13 +1037,21 @@ static void qgemm_impl(const dav2_tensor_t *a, const conv_desc_t *cv,
                   && (M & 1) == 0 && (cv || N <= 128) && (long)N * M <= DAV2_ACCEL_CR_WORDS
                   && (!res || (res->n == N && res->c == M && (((uintptr_t)res->v) & 3u) == 0));
     dav2_accel_stats_t st;
+    st.v = 0;
+    st.tiles = 0;
     int run = 0;
-    if (cv && use_onchip) {
+    if (cv && cv->dw) {
+        dav2_producer_complete();
+        run = dw_product(a, cv, wt, N, acc, &st, &use_onchip);
+        if (!run)
+            use_onchip = 0;
+    }
+    if (cv && !cv->dw && use_onchip) {
         RNG_ARM();
         run = dav2_accel_conv_onchip_async(a->v, cv->h, cv->w, a->c, cv->k, cv->stride,
                                            cv->pad, wt->w, M, &st, cv->in_relu);
     }
-    if (cv && !run) {
+    if (cv && !cv->dw && !run) {
         use_onchip = 0;
         RNG_ARM();
         run = dav2_accel_conv_async(a->v, cv->h, cv->w, a->c, cv->k, cv->stride,
@@ -924,7 +1060,23 @@ static void qgemm_impl(const dav2_tensor_t *a, const conv_desc_t *cv,
     if (cv && run) {
         /* the block gathers the patches itself: no im2col matrix */
         dav2_producer_complete();
+    } else if (cv && cv->dw) {
+        dw_cpu(a, cv, wt, N, acc);
+        dav2_prof_add(DAV2_PROF_GEMM_CPU, dav2_cycles() - t_start);
+        t_start = dav2_cycles();
     } else {
+        dav2_tensor_t a_compact;
+        if (cv && conv_view_pitch) {
+            /* the block declined the view (dav2_conv2d_range): the CPU
+             * paths below need the channels side by side */
+            a_compact = dav2_tensor_new(a->n, a->c);
+            if (!a_compact.v) { dav2_arena_release(mark); return; }
+            for (int r = 0; r < a->n; r++)
+                memcpy(a_compact.v + (size_t)r * a->c, a->v + (size_t)r * conv_view_pitch,
+                       (size_t)a->c * sizeof(int16_t));
+            a_compact.scale = a->scale;
+            a = &a_compact;
+        }
         dav2_tensor_t cols = *a;
         if (cv) {
             dav2_producer_complete();         /* im2col reads all of a */
@@ -1105,6 +1257,12 @@ static void qgemm_impl(const dav2_tensor_t *a, const conv_desc_t *cv,
     int par_done = 0;
     /* CTRL.dpar: the block derives the parameters from its range table */
     int dpar = rng_used && par_shift >= 1 && (!wt->b || gb_fast);
+    dav2_cv_prof[0]++;
+    dav2_cv_prof[1] += use_onchip != 0;
+    dav2_cv_prof[2] += dpar != 0;
+    if (!use_onchip) dav2_cv_prof[4] += (uint64_t)N * M;
+    dav2_cv_prof[5] += dav2_cycles() - t_start;
+    const uint64_t t_rq0 = dav2_cycles();
 #define PAR_UPTO(end_m) do {                                                  \
         uint64_t par_t0_ = dav2_cycles();                                     \
         for (; !dpar && par_done < (end_m); par_done++) {                     \
@@ -1243,6 +1401,11 @@ static void qgemm_impl(const dav2_tensor_t *a, const conv_desc_t *cv,
             dst = (int16_t *)dav2_arena_alloc((size_t)N * M * sizeof(int16_t));
             if (!dst) ok = 0;
         }
+        if (relu == 2 && !epi.lut) {
+            /* ReLU6: the upper limit in the same job (RQ_CLAMP) */
+            epi.clamp = 1;
+            epi.clamp_hi = relu6_top(fin_scale);
+        }
         for (int m0 = 0; m0 < M && ok; m0 += RQ_CHUNK) {
             int mc = M - m0 < RQ_CHUNK ? M - m0 : RQ_CHUNK;
             PAR_UPTO(m0 + mc);                    /* overlaps the previous chunk */
@@ -1274,6 +1437,9 @@ static void qgemm_impl(const dav2_tensor_t *a, const conv_desc_t *cv,
             out->c = M;
             out->scale = fin_scale;
             out->amax_q = epi.lut ? -1 : rq_amax;
+            relu6_hw = epi.clamp;
+            dav2_cv_prof[3]++;
+            dav2_cv_prof[6] += dav2_cycles() - t_rq0;
             if (rst_chunks) {
                 for (int n = 0; n < N; n++) {
                     int32_t mx = -32768, mn = 32767, sm = 0;
@@ -1410,8 +1576,30 @@ redo_on_cpu:
      * CPU's. */
     dav2_arena_release(mark);
     qgemm_no_onchip++;                    /* the redo keeps its result in DDR3 */
-    qgemm_impl(a_in, cv_in, wt, res, relu, gelu, out);
+    qgemm_impl_core(a_in, cv_in, wt, res, relu, gelu, out);
     qgemm_no_onchip--;
+}
+
+/* qgemm_impl_core, and ReLU6's upper limit on the CPU when the block did
+ * not apply it. The limit after a ReLU is idempotent, so the result is the
+ * same either way. */
+static void qgemm_impl(const dav2_tensor_t *a, const conv_desc_t *cv,
+                       const dav2_qw_t *wt, const dav2_tensor_t *res, int relu,
+                       int gelu, dav2_tensor_t *out)
+{
+    relu6_hw = 0;
+    qgemm_impl_core(a, cv, wt, res, relu, gelu, out);
+    if (relu != 2 || relu6_hw)
+        return;
+    const int32_t top = relu6_top(out->scale);
+    const int total = out->n * out->c;
+    int32_t omax = 0;
+    for (int i = 0; i < total; i++) {
+        int32_t v = out->v[i];
+        if (v > top) out->v[i] = (int16_t)(v = top);
+        if (v > omax) omax = v;
+    }
+    out->amax_q = omax;
 }
 
 /* -------------------------------------------------------------- LayerNorm */
@@ -2261,7 +2449,22 @@ void dav2_add(const dav2_tensor_t *a, const dav2_tensor_t *b, dav2_tensor_t *out
     dav2_add_t st;
     dav2_add_begin(&st, a, b, out, 0);
     int32_t omax = 0;
-    add_range(a, b, out, st.wide, st.small, st.ma, st.sa, st.mb, st.sb, 0, st.total, &omax);
+    int done = 0;
+    if (st.hw) {
+        /* the block's VADD job, in chunks of whole words; the tail below */
+        while (st.total - done >= 4) {
+            const int nc = st.total - done > 2048 ? 2048 : (st.total - done) & ~3;
+            if (!dav2_accel_vadd_async(a->v + done, b->v + done, out->v + done, nc,
+                                       st.ma, st.sa, st.mb, st.sb, &omax))
+                break;
+            done += nc;
+        }
+        if (!dav2_accel_finish()) {
+            done = 0;                   /* the job failed: all on the CPU */
+            omax = 0;
+        }
+    }
+    add_range(a, b, out, st.wide, st.small, st.ma, st.sa, st.mb, st.sb, done, st.total, &omax);
     out->amax_q = omax;
     PROF_STOP(DAV2_PROF_ADD_RELU);
     trace_tensor("add", out);
@@ -2335,6 +2538,15 @@ void dav2_maxpool(const dav2_tensor_t *in, int h, int w, int k, int stride, int 
     const int oh = (h + 2 * pad - k) / stride + 1;
     const int ow = (w + 2 * pad - k) / stride + 1;
     const int c = in->c;
+    if (k == 2 && stride == 2 && pad == 0
+        && dav2_accel_maxpool2(in->v, h, w, c, out->v)) {
+        /* on the block; the largest |out| is found when a consumer needs it */
+        out->n = oh * ow;
+        out->c = c;
+        out->scale = in->scale;
+        out->amax_q = -1;
+        return;
+    }
     int32_t omax = 0;
     for (int oy = 0; oy < oh; oy++) {
         for (int ox = 0; ox < ow; ox++) {
@@ -2415,7 +2627,19 @@ static dav2_xf_t gelu_xf(dav2_xf_t x)
  * (dav2_qgemm_gelu); the same table, so the same result. */
 static int16_t *gelu_table(dav2_xf_t in_scale, dav2_xf_t *out_scale_ret, int packed)
 {
-    dav2_xf_t g[257];
+    /* The result first (it stays in the arena), then the 257 points as
+     * temporaries above it, released at the end: on the stack they were
+     * 2.5 kB of the deepest call path. */
+    void *res = dav2_arena_alloc(packed ? 256 * sizeof(uint32_t) : 16384 * sizeof(int16_t));
+    if (!res)
+        return 0;
+    const size_t tmark = dav2_arena_mark();
+    dav2_xf_t *g = (dav2_xf_t *)dav2_arena_alloc(257 * sizeof(dav2_xf_t));
+    int16_t *lut = (int16_t *)dav2_arena_alloc(257 * sizeof(int16_t));
+    if (!g || !lut) {
+        dav2_arena_release(tmark);
+        return 0;
+    }
     dav2_xf_t amax = XF_ZERO;
     for (int i = 0; i < 257; i++) {
         g[i] = gelu_xf(xf_mul(xf_from_int(i * 64 - 8192), in_scale));
@@ -2424,18 +2648,16 @@ static int16_t *gelu_table(dav2_xf_t in_scale, dav2_xf_t *out_scale_ret, int pac
     dav2_xf_t out_scale = amax.m ? xf_div(amax, xf_from_int(DAV2_ACT_QMAX)) : XF_ONE;
     dav2_xf_t inv = xf_recip(out_scale);
 
-    int16_t lut[257];
     for (int i = 0; i < 257; i++)
         lut[i] = sat_act((int32_t)xf_round(xf_mul(g[i], inv), 0));
 
     if (packed) {
         /* the 257 points for the block's interpolating table (CTRL.lutint):
          * word i = {lut[i+1], lut[i]}; it computes the entries below */
-        uint32_t *pw = (uint32_t *)dav2_arena_alloc(256 * sizeof(uint32_t));
-        if (!pw)
-            return 0;
+        uint32_t *pw = (uint32_t *)res;
         for (int i = 0; i < 256; i++)
             pw[i] = pack16(lut[i], lut[i + 1]);
+        dav2_arena_release(tmark);
         *out_scale_ret = out_scale;
         return (int16_t *)pw;
     }
@@ -2453,9 +2675,7 @@ static int16_t *gelu_table(dav2_xf_t in_scale, dav2_xf_t *out_scale_ret, int pac
      * takes about 4 cycles longer than a DDR3 cache hit. The activations
      * cluster near zero, so the part of the table in use stays mostly in
      * the cache. */
-    int16_t *tab = (int16_t *)dav2_arena_alloc(16384 * sizeof(int16_t));
-    if (!tab)
-        return 0;
+    int16_t *tab = (int16_t *)res;
     for (int i = 0; i < 256; i++) {
         const int32_t lo = lut[i], step = lut[i + 1] - lut[i];
         int16_t *t = tab + 64 * i;
@@ -2467,6 +2687,7 @@ static int16_t *gelu_table(dav2_xf_t in_scale, dav2_xf_t *out_scale_ret, int pac
             acc += step;
         }
     }
+    dav2_arena_release(tmark);
     *out_scale_ret = out_scale;
     return tab;
 }
@@ -2724,10 +2945,19 @@ int dav2_interp_begin(dav2_interp_t *s, const dav2_tensor_t *in, int h, int w,
     s->wide = (C & 1) == 0 && ((((uintptr_t)in->v | (uintptr_t)out->v) & 3u) == 0);
     /* align_corners=true, matching F.interpolate. Weights in Q8. The
      * source position of output row i is i*(h-1)/(oh-1): its integer part
-     * and its fraction, as an exact ratio of integers, rounded to Q8. */
+     * and its fraction, as an exact ratio of integers, rounded to Q8.
+     * With dav2_interp_half (align_corners=false) it is
+     * ((2i + 1) h - oh) / (2 oh), clamped at 0. */
+    const int half = dav2_interp_half;
     for (int i = 0; i < oh; i++) {
         int i0 = 0, wq = 0;
-        if (oh > 1) {
+        if (half) {
+            int num = (2 * i + 1) * h - oh, den = 2 * oh;
+            if (num > 0) {
+                i0 = num / den;
+                wq = ((num % den) * 512 + den) / (2 * den);
+            }
+        } else if (oh > 1) {
             int num = i * (h - 1), den = oh - 1;
             i0 = num / den;
             wq = ((num % den) * 512 + den) / (2 * den);
@@ -2735,11 +2965,19 @@ int dav2_interp_begin(dav2_interp_t *s, const dav2_tensor_t *in, int h, int w,
         if (i0 > h - 1) i0 = h - 1;
         y0a[i] = i0;
         y1a[i] = (i0 + 1 < h) ? i0 + 1 : h - 1;
-        wya[i] = wq;
+        /* at the last row both sources are the same row: any weight gives
+         * that row, and 0 keeps the LERP job from reading row i0 + 1 */
+        wya[i] = (y1a[i] == i0) ? 0 : wq;
     }
     for (int j = 0; j < ow; j++) {
         int j0 = 0, wq = 0;
-        if (ow > 1) {
+        if (half) {
+            int num = (2 * j + 1) * w - ow, den = 2 * ow;
+            if (num > 0) {
+                j0 = num / den;
+                wq = ((num % den) * 512 + den) / (2 * den);
+            }
+        } else if (ow > 1) {
             int num = j * (w - 1), den = ow - 1;
             j0 = num / den;
             wq = ((num % den) * 512 + den) / (2 * den);
@@ -2747,7 +2985,7 @@ int dav2_interp_begin(dav2_interp_t *s, const dav2_tensor_t *in, int h, int w,
         if (j0 > w - 1) j0 = w - 1;
         x0a[j] = j0;
         x1a[j] = (j0 + 1 < w) ? j0 + 1 : w - 1;
-        wxa[j] = wq;
+        wxa[j] = (x1a[j] == j0) ? 0 : wq;
     }
 
     /* Separable, horizontal first:
@@ -2786,6 +3024,8 @@ int dav2_interp_begin(dav2_interp_t *s, const dav2_tensor_t *in, int h, int w,
     }
     return 1;
 }
+
+int dav2_interp_half = 0;   /* in .data: .bss may not be cleared at boot */
 
 void dav2_interpolate(const dav2_tensor_t *in, int h, int w,
                       int oh, int ow, dav2_tensor_t *out)
@@ -2870,11 +3110,89 @@ void dav2_conv2d_into(const dav2_tensor_t *in, int h, int w,
         /* A 1x1 convolution is a GEMM over the pixels as they are; im2col
          * would only copy the tensor. */
         qgemm_impl(in, 0, wt, res, relu, 0, out);
+    } else if (in->c & 3) {
+        /* The gather job needs C to be a multiple of 4 (an RGB image has
+         * 3): add zero channels to the image and zero weights to match.
+         * The sums, and so the result, do not change. */
+        const int c = in->c, c4 = (c + 3) & ~3, kk = k * k;
+        dav2_tensor_t pin = *in;
+        int16_t *v = (int16_t *)dav2_arena_alloc((size_t)in->n * c4 * sizeof(int16_t));
+        int8_t *wv = (int8_t *)dav2_arena_alloc((size_t)wt->m * kk * c4);
+        if (!v || !wv) {
+            conv_desc_t cv = { h, w, k, stride, pad, in_relu };
+            qgemm_impl(in, &cv, wt, res, relu, 0, out);
+        } else {
+            for (int i = 0; i < in->n; i++)
+                for (int j = 0; j < c4; j++)
+                    v[(size_t)i * c4 + j] = j < c ? in->v[(size_t)i * c + j] : 0;
+            for (int m = 0; m < wt->m; m++)
+                for (int p = 0; p < kk; p++)
+                    for (int j = 0; j < c4; j++)
+                        wv[((size_t)m * kk + p) * c4 + j]
+                            = j < c ? wt->w[(size_t)m * wt->k + p * c + j] : 0;
+            pin.v = v;
+            pin.c = c4;
+            pin.rst = 0;
+            pin.rsum = 0;
+            dav2_qw_t pw = *wt;
+            pw.w = wv;
+            pw.k = kk * c4;
+            conv_desc_t cv = { h, w, k, stride, pad, in_relu };
+            qgemm_impl(&pin, &cv, &pw, res, relu, 0, out);
+        }
     } else {
         /* Gathered in hardware when the accelerator can (no patch matrix is
          * ever built); otherwise im2col in software, inside qgemm_impl. */
         conv_desc_t cv = { h, w, k, stride, pad, in_relu };
         qgemm_impl(in, &cv, wt, res, relu, 0, out);
+    }
+    dav2_arena_release(mark);
+}
+
+void dav2_dwconv_into(const dav2_tensor_t *in, int h, int w, const dav2_qw_t *wt,
+                      int k, int stride, int pad, int relu, dav2_tensor_t *out)
+{
+    const size_t mark = dav2_arena_mark();
+    conv_desc_t cv = { h, w, k, stride, pad, 0, 1 };
+    qgemm_impl(in, &cv, wt, 0, relu, 0, out);
+    dav2_arena_release(mark);
+}
+
+void dav2_conv2d_range(const dav2_tensor_t *in, int c0, int nc, int h, int w,
+                       const dav2_qw_t *wt, int k, int stride, int pad,
+                       const dav2_tensor_t *res, int relu, int in_relu,
+                       dav2_tensor_t *out)
+{
+    if (c0 == 0 && nc == in->c) {
+        dav2_conv2d_into(in, h, w, wt, k, stride, pad, res, relu, in_relu, out);
+        return;
+    }
+    const size_t mark = dav2_arena_mark();
+    dav2_tensor_t view = *in;
+    view.v = in->v + c0;
+    view.c = nc;
+    view.amax_q = -1;
+    view.rst = 0;
+    view.rsum = 0;
+    if (dav2_accel_gpitch_ok() && (nc & 3) == 0 && (c0 & 1) == 0 && (in->c & 1) == 0
+        && (!in_relu || dav2_accel_grelu_ok())) {
+        /* the block reads the channel range out of the whole tensor (G_PITCH) */
+        conv_desc_t cv = { h, w, k, stride, pad, in_relu };
+        conv_view_pitch = in->c;
+        dav2_accel_conv_pitch(in->c);
+        qgemm_impl(&view, &cv, wt, res, relu, 0, out);
+        dav2_accel_conv_pitch(0);
+        conv_view_pitch = 0;
+    } else {
+        /* the range as a tensor of its own */
+        dav2_tensor_t part = dav2_tensor_new(in->n, nc);
+        if (part.v) {
+            for (int r = 0; r < in->n; r++)
+                memcpy(part.v + (size_t)r * nc, in->v + (size_t)r * in->c + c0,
+                       (size_t)nc * sizeof(int16_t));
+            part.scale = in->scale;
+            dav2_conv2d_into(&part, h, w, wt, k, stride, pad, res, relu, in_relu, out);
+        }
     }
     dav2_arena_release(mark);
 }

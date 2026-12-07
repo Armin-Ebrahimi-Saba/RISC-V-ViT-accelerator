@@ -13,6 +13,7 @@
  */
 
 #include "dav2.h"
+#include "dav2_accel.h"
 
 #include <string.h>
 
@@ -204,16 +205,30 @@ void dav2_unary(const dav2_tensor_t *in, int fn, dav2_tensor_t *out)
 
 /* -------------------------------------------- grouped convolution (CPU) */
 
+
 /* out[p][o] = b[o] + s[o] * sum over (ky, kx, ci) of w[o][(ky k + kx) cin_g + ci]
  * * in[pixel][g cin_g + ci], g = o / cout_g, with zero padding. The int32
  * sums go to the arena first; the output scale is the bound
- * max over o of (largest |sum| * in_scale * s[o] + |b[o]|) / 8191. */
+ * max over o of (largest |sum| * in_scale * s[o] + |b[o]|) / 8191. relu:
+ * 1 max(out, 0) after the saturation, 2 also min(out, round(6 / scale))
+ * (ReLU6); the scale is unchanged.
+ *
+ * A depthwise convolution (groups = channels) runs on the block: the MAC
+ * job (CTRL.dw) gives acc[o][p] and each tile's per-channel {max, min},
+ * and the requantisation job writes out[p][o] with the same arithmetic as
+ * the loop below. Each step falls back to the CPU when it declines. */
 void dav2_conv_grouped(const dav2_tensor_t *in, int h, int w, const dav2_qw_t *wt,
-                       int k, int stride, int pad, int groups, dav2_tensor_t *out)
+                       int k, int stride, int pad, int groups, int relu,
+                       dav2_tensor_t *out)
 {
+    const int cin = in->c, cout = wt->m;
+    if (groups == cin && cin == cout && wt->k == k * k) {
+        /* depthwise: the GEMM path (on the block when it can) */
+        dav2_dwconv_into(in, h, w, wt, k, stride, pad, relu, out);
+        return;
+    }
     const int oh = (h + 2 * pad - k) / stride + 1;
     const int ow = (w + 2 * pad - k) / stride + 1;
-    const int cin = in->c, cout = wt->m;
     const int cin_g = cin / groups, cout_g = cout / groups;
     const int np = oh * ow;
     const size_t mark = dav2_arena_mark();
@@ -257,6 +272,9 @@ void dav2_conv_grouped(const dav2_tensor_t *in, int h, int w, const dav2_qw_t *w
     }
     const dav2_xf_t os = bound.m ? xf_div(bound, xf_from_int(DAV2_ACT_QMAX)) : XF_ONE;
     const dav2_xf_t inv = xf_recip(os);
+    /* relu == 2 (ReLU6): the largest value, round(6 / scale), as DAV2_UN_RELU6 */
+    const int64_t q6 = xf_round(xf_div(xf_from_int(6), os), 0);
+    const int32_t top6 = q6 > DAV2_ACT_QMAX ? DAV2_ACT_QMAX : (int32_t)q6;
     int32_t omax = 0;
     for (int o = 0; o < cout; o++) {
         int32_t mult;
@@ -264,7 +282,9 @@ void dav2_conv_grouped(const dav2_tensor_t *in, int h, int w, const dav2_qw_t *w
         xf_to_mult(xf_mul(xf_mul(in->scale, wt->s[o]), inv), &mult, &sh);
         const int64_t bq = wt->b ? xf_round(xf_mul(wt->b[o], inv), 0) : 0;
         for (int p = 0; p < np; p++) {
-            const int16_t q = sat14(mul_round(acc[(size_t)p * cout + o], mult, sh) + bq);
+            int16_t q = sat14(mul_round(acc[(size_t)p * cout + o], mult, sh) + bq);
+            if (relu && q < 0) q = 0;
+            if (relu == 2 && q > top6) q = (int16_t)top6;
             out->v[(size_t)p * cout + o] = q;
             const int32_t a = q < 0 ? -q : q;
             if (a > omax) omax = a;
@@ -296,8 +316,41 @@ void dav2_slice(const dav2_tensor_t *in, int axis, int start, int len, dav2_tens
     out->amax_q = -1;
 }
 
+/* round(v * mult / 2^sh) with ties rounded up: the block's rounding (VADD) */
+static inline int16_t rescale_up(int32_t v, int32_t mult, int sh)
+{
+    int64_t p = (int64_t)v * mult;
+    if (sh > 0) p += (int64_t)1 << (sh - 1);
+    return sat14(p >> sh);
+}
+
+/* dst[i] = rescale_up(src[i]) for len values; *omax raised to the largest
+ * |dst|. Whole chunks go to the block's VADD job (b = a, its factor 0). */
+static void rescale_run(const int16_t *src, int16_t *dst, int len, int32_t mult, int sh,
+                        int32_t *omax)
+{
+    int done = 0;
+    if (dav2_accel_vadd_ok() && !((((uintptr_t)src) | ((uintptr_t)dst)) & 3u)) {
+        while (len - done >= 4) {
+            int nc = len - done > 2048 ? 2048 : (len - done) & ~3;
+            if (!dav2_accel_vadd_async(src + done, src + done, dst + done, nc, mult, sh, 0, 0,
+                                       omax))
+                break;
+            done += nc;
+        }
+        if (!dav2_accel_finish())
+            done = 0;                       /* the job failed: all on the CPU */
+    }
+    for (int i = done; i < len; i++) {
+        dst[i] = rescale_up(src[i], mult, sh);
+        const int32_t v = dst[i] < 0 ? -dst[i] : dst[i];
+        if (v > *omax) *omax = v;
+    }
+}
+
 /* out = [a, b] along rows (axis 0) or channels (axis 1), both rescaled to
- * the scale of the larger range: max(amax_a s_a, amax_b s_b) / 8191. */
+ * the scale of the larger range: max(amax_a s_a, amax_b s_b) / 8191. A row
+ * concat rescales each part as one run, on the block when it can. */
 void dav2_concat(const dav2_tensor_t *a, const dav2_tensor_t *b, int axis, dav2_tensor_t *out)
 {
     const dav2_xf_t ra = xf_mul(xf_from_int(amax_of(a)), a->scale);
@@ -313,22 +366,21 @@ void dav2_concat(const dav2_tensor_t *a, const dav2_tensor_t *b, int axis, dav2_
     const int n = axis == 0 ? a->n + b->n : a->n;
     const int c = axis == 0 ? ca : ca + cb;
     int32_t omax = 0;
-    for (int r0 = 0; r0 < n; r0++) {
-        int16_t *o = out->v + (size_t)r0 * c;
-        if (axis == 0) {
-            const int fromb = r0 >= a->n;
-            const int16_t *s = fromb ? b->v + (size_t)(r0 - a->n) * cb : a->v + (size_t)r0 * ca;
-            for (int i = 0; i < c; i++)
-                o[i] = sat14(fromb ? mul_round(s[i], mb, sb) : mul_round(s[i], ma, sa));
-        } else {
+    if (axis == 0) {
+        const int la = a->n * ca;
+        rescale_run(a->v, out->v, la, ma, sa, &omax);
+        rescale_run(b->v, out->v + la, b->n * cb, mb, sb, &omax);
+    } else {
+        for (int r0 = 0; r0 < n; r0++) {
+            int16_t *o = out->v + (size_t)r0 * c;
             for (int i = 0; i < ca; i++)
-                o[i] = sat14(mul_round(a->v[(size_t)r0 * ca + i], ma, sa));
+                o[i] = rescale_up(a->v[(size_t)r0 * ca + i], ma, sa);
             for (int i = 0; i < cb; i++)
-                o[ca + i] = sat14(mul_round(b->v[(size_t)r0 * cb + i], mb, sb));
-        }
-        for (int i = 0; i < c; i++) {
-            const int32_t v = o[i] < 0 ? -o[i] : o[i];
-            if (v > omax) omax = v;
+                o[ca + i] = rescale_up(b->v[(size_t)r0 * cb + i], mb, sb);
+            for (int i = 0; i < c; i++) {
+                const int32_t v = o[i] < 0 ? -o[i] : o[i];
+                if (v > omax) omax = v;
+            }
         }
     }
     out->n = n;

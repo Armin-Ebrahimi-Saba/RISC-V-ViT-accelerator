@@ -200,6 +200,16 @@
           desc: "With lerp: a vector add instead. The two rows a (A_ADDR) and b (A_ADDR + A_STRIDE) of K_LEN int16; word j of the output at C_ADDR + 4j is, per lane, sat14(round(a * ADD_MULT_X / 2^ADD_SHIFT[5:0]) + round(b * ADD_MULT_H / 2^ADD_SHIFT[13:8])), the requantisation's add epilogue. RQ_AMAX is the largest |out|. Present when CAPS bit 20 is set."
         }
         {
+          bits: 31
+          name: "pmax"
+          desc: "Maximum instead of a sum or an interpolation. With vadd: out = sat14(max(round(a * ADD_MULT_X / 2^ADD_SHIFT[5:0]), round(b * ADD_MULT_H / 2^ADD_SHIFT[13:8]))) per lane. With hlerp: output pixel j is, per lane, max(a, b), a from pixel x0, b from pixel x1; the table's w is not used. Max pooling uses both: a vertical vadd, then a horizontal hlerp."
+        }
+        {
+          bits: 30
+          name: "dw"
+          desc: "With gather: a depthwise convolution. The tile is gathered as for a plain convolution (K_LEN = kpos_count * C), but output row m only uses the kpos_count values of channel m: sum over taps j of A[t][j*C + m] * W[m][j]. Weight row m holds the taps as int8 pairs (w_j, 0), the tap count rounded up to even with zero weights, so a row is (kpos_count + 1) / 2 words; W_STRIDE as usual. M_LEN <= C."
+        }
+        {
           bits: 2
           name: "gather"
           desc: "GEMM job only: 1 - the A tile is gathered from an NHWC int16 image as im2col would lay it out (G_ADDR, G_GEOM, G_CHAN, G_CONV, G_START), instead of read from A_ADDR. K_LEN must equal kpos_count * C. C must be even."
@@ -877,6 +887,34 @@
       [
         {
           bits: 31:0
+          name: "val"
+          desc: ""
+        }
+      ]
+    }
+    {
+      name: rq_clamp
+      desc: "Requantisation job: an upper limit after the ReLU. Bit 16 enables it: the output is min(out, bits 15:0 as int16). With CTRL.relu this is ReLU6 (the limit is round(6 / scale)). Sampled when the job starts; software clears it after the start."
+      swaccess: rw
+      hwaccess: hro
+      fields:
+      [
+        {
+          bits: 31:0
+          name: "val"
+          desc: ""
+        }
+      ]
+    }
+    {
+      name: g_pitch
+      desc: "Gather: int16 channels from one pixel to the next in the image, for a job that reads a range of the channels (G_ADDR at the first one). 0: G_CHAN's C. Must be even. Sampled when the job starts."
+      swaccess: rw
+      hwaccess: hro
+      fields:
+      [
+        {
+          bits: 15:0
           name: "val"
           desc: ""
         }

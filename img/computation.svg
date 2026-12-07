@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 3638" role="img" aria-label="Computation flow of one frame: 42 numbered operations from the input image to the depth map, each with the tensors it reads and writes and the memory they live in; parallel work shown with fork and join bars." style="font-family:system-ui,sans-serif;font-size:11px">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 3638" role="img" aria-label="Computation flow of one frame: 35 numbered operations from the input image to the depth map, each with the tensors it reads and writes and the memory they live in; parallel work shown with fork and join bars." style="font-family:system-ui,sans-serif;font-size:11px">
 <rect width="100%" height="100%" fill="#fff"/>
 <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#222"/></marker></defs>
 <text x="20" y="30" font-size="16" font-weight="700">One frame of Depth-Anything V2 on the board: every computation, in order</text>
 <text x="20" y="48" font-size="11">Shapes are [rows × columns] of the matrix the operation sees; int16 activations, int8 weights, int32 sums, xf = m·2^−sh (two int32), f32 = float. 82 tokens = 81 patches + 1 class; 384 = width.</text>
 <rect x="20" y="66" width="14" height="14" rx="3" fill="#fff" stroke="#1c7ed6" stroke-width="1.6"/><text x="40" y="77" font-size="10.5">runs on the CPU</text>
-<rect x="150" y="66" width="14" height="14" rx="3" fill="#fff" stroke="#e8590c" stroke-width="1.6"/><text x="170" y="77" font-size="10.5">runs on the accelerator (inside every such job: read engine ∥ 128 multipliers ∥ write engine, see 3)</text>
+<rect x="150" y="66" width="14" height="14" rx="3" fill="#fff" stroke="#e8590c" stroke-width="1.6"/><text x="170" y="77" font-size="10.5">runs on the accelerator (inside every such job: read engine ∥ 128 lanes × 2 multipliers ∥ write engine, see 3)</text>
 <rect x="700" y="66" width="14" height="14" rx="3" fill="#fff" stroke="#868e96" stroke-width="1.6"/><text x="720" y="77" font-size="10.5">runs on the PC</text>
 <line x1="20" y1="95" x2="60" y2="95" stroke="#e8590c" stroke-width="4"/><text x="66" y="99" font-size="10.5">fork / join: truly concurrent</text>
 <line x1="260" y1="95" x2="300" y2="95" stroke="#495057" stroke-width="4" stroke-dasharray="6 3"/><text x="306" y="99" font-size="10.5">fork / join: independent work, executed one after another today (could be parallel)</text>
@@ -29,6 +29,9 @@
 <rect x="431.3" y="126.5" width="20" height="12" rx="3" fill="#e9ecef" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="435.3" y="136" font-size="9">pc</text>
 <text x="456.90000000000003" y="135" font-size="9.5">PC file system</text>
+<rect x="560" y="126.5" width="31" height="12" rx="3" fill="#ffc9c9" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="564" y="136" font-size="9">rram</text>
+<text x="597" y="135" font-size="9.5">accelerator result RAM, 512 kB (131 072 int32, on chip)</text>
 <text x="20" y="150" font-size="13" font-weight="700">Input</text>
 <line x1="20" y1="156" x2="1100" y2="156" stroke="#adb5bd" stroke-width="1"/>
 <rect x="40" y="168" width="560" height="60" rx="6" fill="#fff" stroke="#868e96" stroke-width="1.6"/>
@@ -42,69 +45,69 @@
 <text x="54" y="214" font-size="9">image</text>
 <text x="91.0" y="213" font-size="10">W  image [126×126×3] int16 + one f32 scale, 95 kB, over JTAG</text>
 <line x1="320.0" y1="228" x2="320.0" y2="242" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
-<rect x="40" y="242" width="560" height="60" rx="6" fill="#fff" stroke="#1c7ed6" stroke-width="1.6"/>
-<circle cx="40" cy="254" r="11" fill="#1c7ed6"/>
+<rect x="40" y="242" width="560" height="60" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
+<circle cx="40" cy="254" r="11" fill="#e8590c"/>
 <text x="40" y="258" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">2</text>
-<text x="56" y="258" font-weight="600" font-size="11">cut into 14×14 patches (im2col, stride 14)</text>
+<text x="56" y="258" font-weight="600" font-size="11">gather the 81 patches of 14×14 pixels (gather mode, stride 14), inside job 3</text>
 <rect x="50" y="265.5" width="37" height="12" rx="3" fill="#d0ebff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="275" font-size="9">image</text>
 <text x="91.0" y="274" font-size="10">R  image [126×126×3]</text>
-<rect x="50" y="278.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="54" y="288" font-size="9">arena</text>
-<text x="91.0" y="287" font-size="10">W  cols [81 × 588] int16  (81 patches, 588 = 14·14·3 values each)</text>
+<rect x="50" y="278.5" width="31" height="12" rx="3" fill="#ffd8a8" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="54" y="288" font-size="9">tile</text>
+<text x="85.2" y="287" font-size="10">W  cols [81 × 588] int16 in the tile RAM; no copy in DDR3 (588 = 14·14·3)</text>
 <line x1="320.0" y1="302" x2="320.0" y2="316" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
 <rect x="40" y="316" width="680" height="150" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
 <circle cx="40" cy="328" r="11" fill="#e8590c"/><text x="40" y="332" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">3</text>
-<text x="56" y="332" font-weight="600" font-size="11">patch-embedding GEMM:  acc = W · colsᵀ   — one accelerator job per 128-row tile (1 tile: 81 rows)</text>
-<rect x="50" y="339.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="54" y="349" font-size="9">arena</text>
-<text x="91.0" y="348" font-size="10">R  cols [81 × 588] int16, 128 rows per tile → tile RAM</text>
+<text x="56" y="332" font-weight="600" font-size="11">patch-embedding GEMM:  acc = W · colsᵀ   — one gathered accelerator job (1 tile: 81 rows)</text>
+<rect x="50" y="339.5" width="37" height="12" rx="3" fill="#d0ebff" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="54" y="349" font-size="9">image</text>
+<text x="91.0" y="348" font-size="10">R  image pixels, gathered as cols [81 × 588] → tile RAM</text>
 <rect x="50" y="352.5" width="31" height="12" rx="3" fill="#c3fae8" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="362" font-size="9">blob</text>
 <text x="85.2" y="361" font-size="10">R  patch_embed.w [384 × 588] int8, streamed once per tile</text>
-<rect x="50" y="365.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="54" y="375" font-size="9">arena</text>
-<text x="91.0" y="374" font-size="10">W  acc [384 × 81] int32   and   stats [1 tile × 384 × {max,min}] int32</text>
+<rect x="50" y="365.5" width="31" height="12" rx="3" fill="#ffc9c9" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="54" y="375" font-size="9">rram</text>
+<text x="85.2" y="374" font-size="10">W  acc [384 × 81] int32;  the range unit keeps the output range</text>
 <line x1="60" y1="390" x2="700" y2="390" stroke="#e8590c" stroke-width="4"/>
 <rect x="60" y="398" width="210" height="44" rx="4" fill="#fff5f0" stroke="#e8590c" stroke-width="1"/>
 <text x="165" y="413" text-anchor="middle" font-weight="600" font-size="10">read engine</text>
 <text x="165" y="426" text-anchor="middle" font-size="9">up to 8 word requests in flight; reord</text>
 <text x="165" y="437" text-anchor="middle" font-size="9">er buffer; lost response re-issued</text>
 <rect x="280" y="398" width="210" height="44" rx="4" fill="#fff5f0" stroke="#e8590c" stroke-width="1"/>
-<text x="385" y="413" text-anchor="middle" font-weight="600" font-size="10">128 multiply-accumulate units</text>
-<text x="385" y="426" text-anchor="middle" font-size="9">one int8 weight × 128 int16 activations</text>
-<text x="385" y="437" text-anchor="middle" font-size="9"> per cycle</text>
+<text x="385" y="413" text-anchor="middle" font-weight="600" font-size="10">128 lanes × 2 multipliers</text>
+<text x="385" y="426" text-anchor="middle" font-size="9">two weights × 128 int16 activations</text>
+<text x="385" y="437" text-anchor="middle" font-size="9">per cycle: 256 MACs</text>
 <rect x="500" y="398" width="210" height="44" rx="4" fill="#fff5f0" stroke="#e8590c" stroke-width="1"/>
 <text x="605" y="413" text-anchor="middle" font-weight="600" font-size="10">write engine</text>
-<text x="605" y="426" text-anchor="middle" font-size="9">128 sums per weight row + {max,min}; up</text>
-<text x="605" y="437" text-anchor="middle" font-size="9"> to 8 writes awaiting ack</text>
+<text x="605" y="426" text-anchor="middle" font-size="9">shadow bank: row m drains while row m+1</text>
+<text x="605" y="437" text-anchor="middle" font-size="9">multiplies; up to 8 writes awaiting ack</text>
 <line x1="60" y1="450" x2="700" y2="450" stroke="#e8590c" stroke-width="4"/>
-<text x="60" y="463" font-size="9.5" fill="#e8590c">the three run concurrently; the block is bound by the bus (3.2 cycles per word)</text>
+<text x="60" y="463" font-size="9.5" fill="#e8590c">the three run concurrently; the block is bound by the bus (1.5 cycles per word on the board)</text>
 <line x1="320.0" y1="466" x2="320.0" y2="480" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
 <rect x="40" y="480" width="560" height="73" rx="6" fill="#fff" stroke="#1c7ed6" stroke-width="1.6"/>
 <circle cx="40" cy="492" r="11" fill="#1c7ed6"/>
 <text x="40" y="496" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">4</text>
-<text x="56" y="496" font-weight="600" font-size="11">requantisation parameters (per output channel)</text>
+<text x="56" y="496" font-weight="600" font-size="11">output scale of the tensor, from the range unit (RNG_VMAX, RNG_VMIN)</text>
 <rect x="50" y="503.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="513" font-size="9">arena</text>
-<text x="91.0" y="512" font-size="10">R  stats [1 × 384 × {max,min}]</text>
+<text x="91.0" y="512" font-size="10">R  RNG_VMAX, RNG_VMIN (two block registers)</text>
 <rect x="50" y="516.5" width="31" height="12" rx="3" fill="#c3fae8" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="526" font-size="9">blob</text>
-<text x="85.2" y="525" font-size="10">R  patch_embed scale [384] xf, bias [384] xf</text>
+<text x="85.2" y="525" font-size="10">R  patch_embed scale [384] xf, bias [384] xf (loaded by job 3 as its range table)</text>
 <rect x="50" y="529.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="539" font-size="9">arena</text>
-<text x="91.0" y="538" font-size="10">W  params [384 × {mult, shift, bias}] int32; one output scale (xf) for the tensor</text>
+<text x="91.0" y="538" font-size="10">W  one output scale (xf) for the tensor and a few scalars</text>
 <line x1="320.0" y1="553" x2="320.0" y2="567" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
 <rect x="40" y="567" width="560" height="85" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
 <circle cx="40" cy="579" r="11" fill="#e8590c"/>
 <text x="40" y="583" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">5</text>
-<text x="56" y="583" font-weight="600" font-size="11">requantisation job:  emb[n][m] = sat14((acc[m][n]·mult + 2^(s−1)) &gt;&gt; s + bias)</text>
-<rect x="50" y="590.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="54" y="600" font-size="9">arena</text>
-<text x="91.0" y="599" font-size="10">R  acc [384 × 81] int32 (read transposed into tile RAM)</text>
+<text x="56" y="583" font-weight="600" font-size="11">requantisation job:  emb[n][m] = sat14((acc[m][n]·mult_m + 2^(s−1)) &gt;&gt; s + bias_m)</text>
+<rect x="50" y="590.5" width="31" height="12" rx="3" fill="#ffc9c9" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="54" y="600" font-size="9">rram</text>
+<text x="85.2" y="599" font-size="10">R  acc [384 × 81] int32 (read transposed into tile RAM)</text>
 <rect x="50" y="603.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="613" font-size="9">arena</text>
-<text x="91.0" y="612" font-size="10">R  params [384 × 3]</text>
+<text x="91.0" y="612" font-size="10">mult_m, shift, bias_m: derived on the block per row (CTRL.dpar)</text>
 <rect x="50" y="616.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="626" font-size="9">arena</text>
 <text x="91.0" y="625" font-size="10">W  emb [81 × 384] int16</text>
@@ -113,7 +116,7 @@
 <rect x="40" y="666" width="560" height="73" rx="6" fill="#fff" stroke="#1c7ed6" stroke-width="1.6"/>
 <circle cx="40" cy="678" r="11" fill="#1c7ed6"/>
 <text x="40" y="682" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">6</text>
-<text x="56" y="682" font-weight="600" font-size="11">tokens:  x = [cls + pos₀ ;  emb + pos₁..₈₁]   (Q24 integers, requantised once)</text>
+<text x="56" y="682" font-weight="600" font-size="11">tokens:  x = [cls + pos₀ ;  emb + pos₁..₈₁]   (int32 on the CPU, then a requant job)</text>
 <rect x="50" y="689.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="699" font-size="9">arena</text>
 <text x="91.0" y="698" font-size="10">R  emb [81 × 384]</text>
@@ -122,15 +125,15 @@
 <text x="85.2" y="711" font-size="10">R  cls_token [384] Q24,  pos_embed [82 × 384] Q24</text>
 <rect x="50" y="715.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="725" font-size="9">arena</text>
-<text x="91.0" y="724" font-size="10">W  x [82 × 384] int16  — the token matrix every block updates</text>
+<text x="91.0" y="724" font-size="10">W  x [82 × 384] int16 + each token’s extremes and sums  — the token matrix</text>
 <line x1="320.0" y1="739" x2="320.0" y2="753" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
 <text x="20" y="769" font-size="13" font-weight="700">Transformer encoder — steps 7–21 repeat for blocks b = 1 … 12 (weights of block b from the blob)</text>
 <line x1="20" y1="775" x2="1100" y2="775" stroke="#adb5bd" stroke-width="1"/>
 <rect x="30" y="783" width="1060" height="1468" rx="8" fill="none" stroke="#1c7ed6" stroke-width="1.2" stroke-dasharray="8 4"/>
-<rect x="40" y="799" width="560" height="73" rx="6" fill="#fff" stroke="#1c7ed6" stroke-width="1.6"/>
-<circle cx="40" cy="811" r="11" fill="#1c7ed6"/>
+<rect x="40" y="799" width="560" height="73" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
+<circle cx="40" cy="811" r="11" fill="#e8590c"/>
 <text x="40" y="815" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">7</text>
-<text x="56" y="815" font-weight="600" font-size="11">LayerNorm 1:  n = (x − mean_row) / std_row · γ + β</text>
+<text x="56" y="815" font-weight="600" font-size="11">LayerNorm 1:  n = (x − mean) / std · γ + β   (CPU: mean, 1/std; LN job A, B)</text>
 <rect x="50" y="822.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="832" font-size="9">arena</text>
 <text x="91.0" y="831" font-size="10">R  x [82 × 384]</text>
@@ -159,125 +162,98 @@
 <text x="40" y="988" font-size="9.5" fill="#495057">6 attention heads: independent of each other — run one after another today</text>
 <rect x="50" y="997" width="840" height="563" rx="6" fill="none" stroke="#e8590c" stroke-width="1" stroke-dasharray="4 3"/>
 <text x="60" y="1011" font-size="10.5" font-weight="600" fill="#e8590c">head h = 1 … 6  (columns h·64 … h·64+63 of q, k, v)</text>
-<rect x="60" y="1021" width="520" height="99" rx="6" fill="#fff" stroke="#1c7ed6" stroke-width="1.6"/>
-<circle cx="60" cy="1033" r="11" fill="#1c7ed6"/>
+<rect x="60" y="1021" width="520" height="60" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
+<circle cx="60" cy="1033" r="11" fill="#e8590c"/>
 <text x="60" y="1037" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">9</text>
-<text x="76" y="1037" font-weight="600" font-size="11">gather this head, scale to 11 bits, split the int16 operands into int8 halves</text>
+<text x="76" y="1037" font-weight="600" font-size="11">transposition job:  vᵀ = this head’s value columns, transposed</text>
 <rect x="70" y="1044.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="74" y="1054" font-size="9">arena</text>
-<text x="111.0" y="1053" font-size="10">R  q, k, v slices of qkv [82 × 64] each</text>
-<rect x="70" y="1057.5" width="49" height="12" rx="3" fill="#fff3bf" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="74" y="1067" font-size="9">scratch</text>
-<text x="122.6" y="1066" font-size="10">W  q, k copies [82 × 64] (range search)</text>
-<rect x="70" y="1070.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="74" y="1080" font-size="9">arena</text>
-<text x="111.0" y="1079" font-size="10">(k: no copy, read in place from qkv)</text>
-<rect x="70" y="1083.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="74" y="1093" font-size="9">arena</text>
-<text x="111.0" y="1092" font-size="10">W  q_hi = q&gt;&gt;4, q_lo = q&amp;15  [82 × 64] int8 each</text>
-<rect x="70" y="1096.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="74" y="1106" font-size="9">arena</text>
-<text x="111.0" y="1105" font-size="10">W  vᵀ_hi = v&gt;&gt;6, vᵀ_lo = v&amp;63  [64 × 84] int8 each (transposed, padded to 84)</text>
-<line x1="320.0" y1="1120" x2="320.0" y2="1134" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
-<line x1="60" y1="1134" x2="580" y2="1134" stroke="#495057" stroke-width="4" stroke-dasharray="6 3"/>
-<text x="60" y="1147" font-size="9.5" fill="#495057">two independent jobs — sequential today</text>
-<rect x="60" y="1154" width="250.0" height="73" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
-<circle cx="60" cy="1166" r="11" fill="#e8590c"/>
-<text x="60" y="1170" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">10a</text>
-<text x="76" y="1170" font-weight="600" font-size="11">S_hi = k · q_hiᵀ</text>
-<rect x="70" y="1177.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="74" y="1187" font-size="9">arena</text>
-<text x="111.0" y="1186" font-size="10">R  k [82 × 64] in qkv</text>
-<rect x="70" y="1190.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="74" y="1200" font-size="9">arena</text>
-<text x="111.0" y="1199" font-size="10">R  q_hi [82 × 64]</text>
-<rect x="70" y="1203.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="74" y="1213" font-size="9">arena</text>
-<text x="111.0" y="1212" font-size="10">W  S_hi [82 × 82] int32</text>
-<rect x="330.0" y="1154" width="250.0" height="73" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
-<circle cx="330.0" cy="1166" r="11" fill="#e8590c"/>
-<text x="330.0" y="1170" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">10b</text>
-<text x="346.0" y="1170" font-weight="600" font-size="11">S_lo = k · q_loᵀ</text>
-<rect x="340.0" y="1177.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="344.0" y="1187" font-size="9">arena</text>
-<text x="381.0" y="1186" font-size="10">R  k [82 × 64] in qkv</text>
-<rect x="340.0" y="1190.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="344.0" y="1200" font-size="9">arena</text>
-<text x="381.0" y="1199" font-size="10">R  q_lo [82 × 64]</text>
-<rect x="340.0" y="1203.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="344.0" y="1213" font-size="9">arena</text>
-<text x="381.0" y="1212" font-size="10">W  S_lo [82 × 82] int32</text>
-<line x1="60" y1="1235" x2="580" y2="1235" stroke="#495057" stroke-width="4" stroke-dasharray="6 3"/>
-<line x1="320.0" y1="1235" x2="320.0" y2="1247" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
-<rect x="60" y="1247" width="520" height="87" rx="6" fill="#fff" stroke="#1c7ed6" stroke-width="1.6"/>
-<circle cx="60" cy="1259" r="11" fill="#1c7ed6"/>
-<text x="60" y="1263" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">11</text>
-<text x="76" y="1263" font-weight="600" font-size="11">softmax per query row:  S = 16·S_hi + S_lo;  P[t][m] = 2^((S[t][m] −</text>
-<text x="76" y="1277" font-weight="600" font-size="11">max_t)·scale·log2e) in Q15, then divided by the row sum</text>
-<rect x="70" y="1284.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="74" y="1294" font-size="9">arena</text>
-<text x="111.0" y="1293" font-size="10">R  S_hi, S_lo [82 × 82]</text>
-<rect x="70" y="1297.5" width="49" height="12" rx="3" fill="#fff3bf" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="74" y="1307" font-size="9">scratch</text>
-<text x="122.6" y="1306" font-size="10">(none: S is read twice)</text>
-<rect x="70" y="1310.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="74" y="1320" font-size="9">arena</text>
-<text x="111.0" y="1319" font-size="10">W  P [82 × 84] int16 (Q15, padded), sum[82] int32, 1/sum[82] int64</text>
-<line x1="320.0" y1="1334" x2="320.0" y2="1348" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
-<line x1="60" y1="1348" x2="580" y2="1348" stroke="#495057" stroke-width="4" stroke-dasharray="6 3"/>
-<text x="60" y="1361" font-size="9.5" fill="#495057">two independent jobs — sequential today</text>
-<rect x="60" y="1368" width="250.0" height="73" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
-<circle cx="60" cy="1380" r="11" fill="#e8590c"/>
-<text x="60" y="1384" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">12a</text>
-<text x="76" y="1384" font-weight="600" font-size="11">C_hi = P · vᵀ_hiᵀ</text>
-<rect x="70" y="1391.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="74" y="1401" font-size="9">arena</text>
-<text x="111.0" y="1400" font-size="10">R  P [82 × 84]</text>
-<rect x="70" y="1404.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="74" y="1414" font-size="9">arena</text>
-<text x="111.0" y="1413" font-size="10">R  vᵀ_hi [64 × 84]</text>
-<rect x="70" y="1417.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="74" y="1427" font-size="9">arena</text>
-<text x="111.0" y="1426" font-size="10">W  C_hi [64 × 82] int32</text>
-<rect x="330.0" y="1368" width="250.0" height="73" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
-<circle cx="330.0" cy="1380" r="11" fill="#e8590c"/>
-<text x="330.0" y="1384" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">12b</text>
-<text x="346.0" y="1384" font-weight="600" font-size="11">C_lo = P · vᵀ_loᵀ</text>
-<rect x="340.0" y="1391.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="344.0" y="1401" font-size="9">arena</text>
-<text x="381.0" y="1400" font-size="10">R  P [82 × 84]</text>
-<rect x="340.0" y="1404.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="344.0" y="1414" font-size="9">arena</text>
-<text x="381.0" y="1413" font-size="10">R  vᵀ_lo [64 × 84]</text>
-<rect x="340.0" y="1417.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="344.0" y="1427" font-size="9">arena</text>
-<text x="381.0" y="1426" font-size="10">W  C_lo [64 × 82] int32</text>
-<line x1="60" y1="1449" x2="580" y2="1449" stroke="#495057" stroke-width="4" stroke-dasharray="6 3"/>
-<line x1="320.0" y1="1449" x2="320.0" y2="1461" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
-<rect x="60" y="1461" width="520" height="87" rx="6" fill="#fff" stroke="#1c7ed6" stroke-width="1.6"/>
-<circle cx="60" cy="1473" r="11" fill="#1c7ed6"/>
-<text x="60" y="1477" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">13</text>
-<text x="76" y="1477" font-weight="600" font-size="11">normalise:  ctx[t][d] = ((64·C_hi + C_lo)[d][t] + 2^14) >> 15   (P already</text>
-<text x="76" y="1491" font-weight="600" font-size="11">sums to 2^15 per row, so no division)</text>
-<rect x="70" y="1498.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="74" y="1508" font-size="9">arena</text>
-<text x="111.0" y="1507" font-size="10">R  C_hi, C_lo [64 × 82]</text>
-<rect x="70" y="1511.5" width="49" height="12" rx="3" fill="#fff3bf" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="74" y="1521" font-size="9">scratch</text>
-<text x="122.6" y="1520" font-size="10">W  ctx head slice [82 × 64], assembled then copied out</text>
-<rect x="70" y="1524.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
-<text x="74" y="1534" font-size="9">arena</text>
-<text x="111.0" y="1533" font-size="10">W  ctx [82 × 384] int16, columns of head h</text>
-<text x="604" y="1037" font-size="10" fill="#e8590c">Why the halves: the accelerator multiplies</text>
-<text x="604" y="1050" font-size="10" fill="#e8590c">int16 × int8. q and v are int16, so each is</text>
-<text x="604" y="1063" font-size="10" fill="#e8590c">split into a high and a low int8 part and the</text>
-<text x="604" y="1076" font-size="10" fill="#e8590c">product is run twice: a·x = 2ˢ·(a·hi) + (a·lo).</text>
-<text x="604" y="1089" font-size="10" fill="#e8590c">Exact — no rounding anywhere in 10–12.</text>
-<text x="604" y="1102" font-size="10" fill="#495057"></text>
-<text x="604" y="1115" font-size="10" fill="#495057">Per head the accelerator does 4 jobs of</text>
-<text x="604" y="1128" font-size="10" fill="#495057">82×64×82 or 82×84×64 MACs; the CPU does</text>
-<text x="604" y="1141" font-size="10" fill="#495057">the gathers, 6 724 exponentials and 5 248</text>
-<text x="604" y="1154" font-size="10" fill="#495057">normalisations.</text>
+<text x="111.0" y="1053" font-size="10">R  v of head h in qkv [82 × 64] int16</text>
+<rect x="70" y="1057.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="74" y="1067" font-size="9">arena</text>
+<text x="111.0" y="1066" font-size="10">W  vᵀ [64 × 84] int16 (padded to 84)</text>
+<line x1="320.0" y1="1081" x2="320.0" y2="1095" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
+<rect x="60" y="1095" width="520" height="73" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
+<circle cx="60" cy="1107" r="11" fill="#e8590c"/>
+<text x="60" y="1111" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">10</text>
+<text x="76" y="1111" font-weight="600" font-size="11">score GEMM, int16 weights:  S = k · qᵀ   (q shifted to 11 bits by the block)</text>
+<rect x="70" y="1118.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="74" y="1128" font-size="9">arena</text>
+<text x="111.0" y="1127" font-size="10">R  k [82 × 64] in qkv, in place (A, tile RAM)</text>
+<rect x="70" y="1131.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="74" y="1141" font-size="9">arena</text>
+<text x="111.0" y="1140" font-size="10">R  q [82 × 64] in qkv, in place (weights, CTRL.w16, CTRL.wsh)</text>
+<rect x="70" y="1144.5" width="31" height="12" rx="3" fill="#ffc9c9" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="74" y="1154" font-size="9">rram</text>
+<text x="105.0" y="1153" font-size="10">W  S [82 × 82] int32;  each query’s largest score → arena</text>
+<line x1="320.0" y1="1168" x2="320.0" y2="1182" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
+<rect x="60" y="1182" width="520" height="60" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
+<circle cx="60" cy="1194" r="11" fill="#e8590c"/>
+<text x="60" y="1198" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">11a</text>
+<text x="76" y="1198" font-weight="600" font-size="11">exponential job:  Pᵀ[m][t] = 2^((S[t][m] − max_t)·c) in Q15 (lookup table)</text>
+<rect x="70" y="1205.5" width="31" height="12" rx="3" fill="#ffc9c9" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="74" y="1215" font-size="9">rram</text>
+<text x="105.0" y="1214" font-size="10">R  S [82 × 82] int32</text>
+<rect x="70" y="1218.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="74" y="1228" font-size="9">arena</text>
+<text x="111.0" y="1227" font-size="10">W  Pᵀ [82 × 84] int16 and each query’s sum [82] (CTRL.msums)</text>
+<line x1="320.0" y1="1242" x2="320.0" y2="1256" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
+<rect x="60" y="1256" width="520" height="60" rx="6" fill="#fff" stroke="#1c7ed6" stroke-width="1.6"/>
+<circle cx="60" cy="1268" r="11" fill="#1c7ed6"/>
+<text x="60" y="1272" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">11b</text>
+<text x="76" y="1272" font-weight="600" font-size="11">one reciprocal per query:  i_q = (2^31 − 2^16) / sum_q   (82 divisions)</text>
+<rect x="70" y="1279.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="74" y="1289" font-size="9">arena</text>
+<text x="111.0" y="1288" font-size="10">R  sum [82]</text>
+<rect x="70" y="1292.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="74" y="1302" font-size="9">arena</text>
+<text x="111.0" y="1301" font-size="10">W  params [82 × {i_q, 16, 0}]</text>
+<line x1="320.0" y1="1316" x2="320.0" y2="1330" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
+<rect x="60" y="1330" width="520" height="60" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
+<circle cx="60" cy="1342" r="11" fill="#e8590c"/>
+<text x="60" y="1346" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">11c</text>
+<text x="76" y="1346" font-weight="600" font-size="11">normalisation job:  P[t][m] = (Pᵀ[m][t] · i_t + 2^15) >> 16, transposed back</text>
+<rect x="70" y="1353.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="74" y="1363" font-size="9">arena</text>
+<text x="111.0" y="1362" font-size="10">R  Pᵀ [82 × 84], params [82 × 3]</text>
+<rect x="70" y="1366.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="74" y="1376" font-size="9">arena</text>
+<text x="111.0" y="1375" font-size="10">W  P [82 × 84] int16; each row sums to 2^15</text>
+<line x1="320.0" y1="1390" x2="320.0" y2="1404" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
+<rect x="60" y="1404" width="520" height="73" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
+<circle cx="60" cy="1416" r="11" fill="#e8590c"/>
+<text x="60" y="1420" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">12</text>
+<text x="76" y="1420" font-weight="600" font-size="11">context GEMM, int16 weights:  C = P · (vᵀ)ᵀ</text>
+<rect x="70" y="1427.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="74" y="1437" font-size="9">arena</text>
+<text x="111.0" y="1436" font-size="10">R  P [82 × 84] (A, tile RAM)</text>
+<rect x="70" y="1440.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="74" y="1450" font-size="9">arena</text>
+<text x="111.0" y="1449" font-size="10">R  vᵀ [64 × 84] (weights)</text>
+<rect x="70" y="1453.5" width="31" height="12" rx="3" fill="#ffc9c9" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="74" y="1463" font-size="9">rram</text>
+<text x="105.0" y="1462" font-size="10">W  C [64 × 82] int32</text>
+<line x1="320.0" y1="1477" x2="320.0" y2="1491" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
+<rect x="60" y="1491" width="520" height="60" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
+<circle cx="60" cy="1503" r="11" fill="#e8590c"/>
+<text x="60" y="1507" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">13</text>
+<text x="76" y="1507" font-weight="600" font-size="11">requantisation job:  ctx[t][d] = (C[d][t] + 2^14) >> 15   (no division)</text>
+<rect x="70" y="1514.5" width="31" height="12" rx="3" fill="#ffc9c9" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="74" y="1524" font-size="9">rram</text>
+<text x="105.0" y="1523" font-size="10">R  C [64 × 82] int32</text>
+<rect x="70" y="1527.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
+<text x="74" y="1537" font-size="9">arena</text>
+<text x="111.0" y="1536" font-size="10">W  ctx [82 × 384] int16, columns of head h</text>
+<text x="604" y="1037" font-size="10" fill="#e8590c">int16 × int16: the block multiplies the int16</text>
+<text x="604" y="1050" font-size="10" fill="#e8590c">q, k, v and P directly (CTRL.w16), so each</text>
+<text x="604" y="1063" font-size="10" fill="#e8590c">product runs once. Exact: no rounding in 10–12.</text>
+<text x="604" y="1076" font-size="10" fill="#495057"></text>
+<text x="604" y="1089" font-size="10" fill="#495057">Per head the accelerator runs 6 jobs: 9, 10,</text>
+<text x="604" y="1102" font-size="10" fill="#495057">11a, 11c, 12 and 13. The CPU does only the</text>
+<text x="604" y="1115" font-size="10" fill="#495057">82 divisions of 11b. S and C stay in the on-chip</text>
+<text x="604" y="1128" font-size="10" fill="#495057">result RAM. A bitstream without int16 weights</text>
+<text x="604" y="1141" font-size="10" fill="#495057">falls back to an older path that splits q and</text>
+<text x="604" y="1154" font-size="10" fill="#495057">v into int8 halves and runs each GEMM twice.</text>
 <line x1="40" y1="1568" x2="640" y2="1568" stroke="#495057" stroke-width="4" stroke-dasharray="6 3"/>
 <line x1="320.0" y1="1568" x2="320.0" y2="1582" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
 <rect x="40" y="1582" width="560" height="73" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
@@ -305,10 +281,10 @@
 <text x="54" y="1715" font-size="9">arena</text>
 <text x="91.0" y="1714" font-size="10">W  x [82 × 384], in place</text>
 <line x1="320.0" y1="1729" x2="320.0" y2="1743" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
-<rect x="40" y="1743" width="560" height="73" rx="6" fill="#fff" stroke="#1c7ed6" stroke-width="1.6"/>
-<circle cx="40" cy="1755" r="11" fill="#1c7ed6"/>
+<rect x="40" y="1743" width="560" height="73" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
+<circle cx="40" cy="1755" r="11" fill="#e8590c"/>
 <text x="40" y="1759" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">16</text>
-<text x="56" y="1759" font-weight="600" font-size="11">LayerNorm 2:  n2 = LN(x; γ₂, β₂)</text>
+<text x="56" y="1759" font-weight="600" font-size="11">LayerNorm 2:  n2 = LN(x; γ₂, β₂)   (CPU: mean, 1/std; LN job A, B)</text>
 <rect x="50" y="1766.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="1776" font-size="9">arena</text>
 <text x="91.0" y="1775" font-size="10">R  x [82 × 384]</text>
@@ -333,10 +309,10 @@
 <text x="54" y="1889" font-size="9">arena</text>
 <text x="91.0" y="1888" font-size="10">W  hdn [82 × 1536] int16</text>
 <line x1="320.0" y1="1903" x2="320.0" y2="1917" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
-<rect x="40" y="1917" width="560" height="60" rx="6" fill="#fff" stroke="#1c7ed6" stroke-width="1.6"/>
-<circle cx="40" cy="1929" r="11" fill="#1c7ed6"/>
+<rect x="40" y="1917" width="560" height="60" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
+<circle cx="40" cy="1929" r="11" fill="#e8590c"/>
 <text x="40" y="1933" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">18</text>
-<text x="56" y="1933" font-weight="600" font-size="11">GELU:  hdn = T[hdn]  (16384-entry table, in fc1's requantisation job)</text>
+<text x="56" y="1933" font-weight="600" font-size="11">GELU:  hdn = GELU(hdn)  (257-point table, interpolated, in fc1's requantisation job)</text>
 <rect x="50" y="1940.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="1950" font-size="9">arena</text>
 <text x="91.0" y="1949" font-size="10">R  hdn [82 × 1536]</text>
@@ -372,8 +348,8 @@
 <rect x="40" y="2152" width="560" height="87" rx="6" fill="#fff" stroke="#1c7ed6" stroke-width="1.6"/>
 <circle cx="40" cy="2164" r="11" fill="#1c7ed6"/>
 <text x="40" y="2168" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">21</text>
-<text x="56" y="2168" font-weight="600" font-size="11">feature tap — only after blocks 3, 6, 9 and 12:  feats[i] = LN(x; γ, β)[1..81]   (class</text>
-<text x="56" y="2182" font-weight="600" font-size="11">token dropped)</text>
+<text x="56" y="2168" font-weight="600" font-size="11">feature tap — only after blocks 3, 6, 9 and 12:  feats[i] = LN(x)[1..81]   (class token dropped;</text>
+<text x="56" y="2182" font-weight="600" font-size="11">the CPU writes the rows during the next block’s accelerator waits)</text>
 <rect x="50" y="2189.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="2199" font-size="9">arena</text>
 <text x="91.0" y="2198" font-size="10">R  x [82 × 384]</text>
@@ -560,7 +536,7 @@
 <text x="40" y="2673" font-size="10">Every 3×3 convolution above is: the accelerator gathers each pixel’s 3×3 neighbourhood itself (gather mode), multiplies, and requantises.</text>
 <text x="20" y="2695" font-size="13" font-weight="700">Fusion — coarse to fine; each step needs the previous one (strictly sequential)</text>
 <line x1="20" y1="2701" x2="1100" y2="2701" stroke="#adb5bd" stroke-width="1"/>
-<text x="40" y="2717" font-size="10">RCU(t) = t + conv3×3(relu(conv3×3(relu(t))))  — two 3×3 convolutions (gathered GEMM + requant, weights rf·.u·c1/c2 [64 × 576]); the first ReLU on the CPU, the second ReLU and the add in the requant jobs.</text>
+<text x="40" y="2717" font-size="10">RCU(t) = t + conv3×3(relu(conv3×3(relu(t))))  — two 3×3 convolutions (gathered GEMM + requant, weights rf·.u·c1/c2 [64 × 576]); the first ReLU in the gather, the second ReLU and the add in the requant jobs.</text>
 <rect x="40" y="2729" width="760" height="85" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
 <circle cx="40" cy="2741" r="11" fill="#e8590c"/>
 <text x="40" y="2745" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">26</text>
@@ -574,7 +550,7 @@
 <rect x="50" y="2778.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="2788" font-size="9">arena</text>
 <text x="91.0" y="2787" font-size="10">W  path4 [9×9 × 64]</text>
-<text x="50" y="2800" font-size="9.5" font-style="italic" fill="#495057">bilinear 5×5 → 9×9 on the CPU</text>
+<text x="50" y="2800" font-size="9.5" font-style="italic" fill="#495057">bilinear 5×5 → 9×9: horizontal and vertical interpolation jobs on the accelerator</text>
 <line x1="420.0" y1="2814" x2="420.0" y2="2826" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
 <rect x="40" y="2826" width="760" height="85" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
 <circle cx="40" cy="2838" r="11" fill="#e8590c"/>
@@ -589,7 +565,7 @@
 <rect x="50" y="2875.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="2885" font-size="9">arena</text>
 <text x="91.0" y="2884" font-size="10">W  path3 [18×18 × 64]</text>
-<text x="50" y="2897" font-size="9.5" font-style="italic" fill="#495057">add on the CPU; bilinear 9 → 18 on the CPU</text>
+<text x="50" y="2897" font-size="9.5" font-style="italic" fill="#495057">add: an add job (CTRL.vadd); bilinear 9 → 18: interpolation jobs</text>
 <line x1="420.0" y1="2911" x2="420.0" y2="2923" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
 <rect x="40" y="2923" width="760" height="85" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
 <circle cx="40" cy="2935" r="11" fill="#e8590c"/>
@@ -604,7 +580,7 @@
 <rect x="50" y="2972.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="2982" font-size="9">arena</text>
 <text x="91.0" y="2981" font-size="10">W  path2 [36×36 × 64]</text>
-<text x="50" y="2994" font-size="9.5" font-style="italic" fill="#495057">bilinear 18 → 36 on the CPU</text>
+<text x="50" y="2994" font-size="9.5" font-style="italic" fill="#495057">add job; bilinear 18 → 36: interpolation jobs</text>
 <line x1="420.0" y1="3008" x2="420.0" y2="3020" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
 <rect x="40" y="3020" width="760" height="85" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
 <circle cx="40" cy="3032" r="11" fill="#e8590c"/>
@@ -619,7 +595,7 @@
 <rect x="50" y="3069.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="3079" font-size="9">arena</text>
 <text x="91.0" y="3078" font-size="10">W  path1 [72×72 × 64]</text>
-<text x="50" y="3091" font-size="9.5" font-style="italic" fill="#495057">bilinear 36 → 72 on the CPU</text>
+<text x="50" y="3091" font-size="9.5" font-style="italic" fill="#495057">add job; bilinear 36 → 72: interpolation jobs</text>
 <line x1="420.0" y1="3105" x2="420.0" y2="3117" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
 <text x="20" y="3129" font-size="13" font-weight="700">Output</text>
 <line x1="20" y1="3135" x2="1100" y2="3135" stroke="#adb5bd" stroke-width="1"/>
@@ -637,10 +613,10 @@
 <text x="54" y="3202" font-size="9">arena</text>
 <text x="91.0" y="3201" font-size="10">W  o1 [72×72 × 32]</text>
 <line x1="420.0" y1="3216" x2="420.0" y2="3228" stroke="#222" stroke-width="1.4" marker-end="url(#ar)"/>
-<rect x="40" y="3228" width="760" height="60" rx="6" fill="#fff" stroke="#1c7ed6" stroke-width="1.6"/>
-<circle cx="40" cy="3240" r="11" fill="#1c7ed6"/>
+<rect x="40" y="3228" width="760" height="60" rx="6" fill="#fff" stroke="#e8590c" stroke-width="1.6"/>
+<circle cx="40" cy="3240" r="11" fill="#e8590c"/>
 <text x="40" y="3244" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">31</text>
-<text x="56" y="3244" font-weight="600" font-size="11">bilinear upsample 72×72 → 126×126 (Q8 weights)</text>
+<text x="56" y="3244" font-weight="600" font-size="11">bilinear upsample 72×72 → 126×126 (Q8 weights): horizontal job per row, then vertical jobs</text>
 <rect x="50" y="3251.5" width="37" height="12" rx="3" fill="#e5dbff" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="3261" font-size="9">arena</text>
 <text x="91.0" y="3260" font-size="10">R  o1 [72×72 × 32]</text>
@@ -690,12 +666,12 @@
 <rect x="40" y="3542" width="760" height="60" rx="6" fill="#fff" stroke="#868e96" stroke-width="1.6"/>
 <circle cx="40" cy="3554" r="11" fill="#868e96"/>
 <text x="40" y="3558" text-anchor="middle" fill="#fff" font-weight="700" font-size="10.5">35</text>
-<text x="56" y="3558" font-weight="600" font-size="11">read the depth map over JTAG (0.7 s), save .npy, compare with the host build (bit-exact), render</text>
+<text x="56" y="3558" font-weight="600" font-size="11">read the depth map over JTAG (0.36 s), convert to float, save .npy, compare with the host build, render</text>
 <rect x="50" y="3565.5" width="43" height="12" rx="3" fill="#ffe8cc" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="3575" font-size="9">result</text>
 <text x="96.8" y="3574" font-size="10">R  depth [126 × 126] int16 + scale</text>
 <rect x="50" y="3578.5" width="20" height="12" rx="3" fill="#e9ecef" stroke="#2b8a3e" stroke-width="0.6"/>
 <text x="54" y="3588" font-size="9">pc</text>
 <text x="73.6" y="3587" font-size="10">W  fpga_depth_&lt;name&gt;.npy, PNG</text>
-<text x="40" y="3618" font-size="10" fill="#495057">Totals per frame: 1 268 accelerator jobs (GEMM and requantisation), 25 MB of weights read from DDR3 once, ~6 MB peak of arena in use; 14.2 s at 50 MHz last measured.</text>
+<text x="40" y="3618" font-size="10" fill="#495057">Totals per frame: 2 378 accelerator jobs (emulator, demo image), 25 MB of weights read from DDR3 once, 6.94 MB peak of arena in use; 1.417 s at 50 MHz on the board (round thirty-four).</text>
 </svg>

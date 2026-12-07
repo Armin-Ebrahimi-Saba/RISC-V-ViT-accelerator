@@ -1,0 +1,98 @@
+loading /home/armin/Public/rvlab/build/sw_project/build/sw.elf ...
+program started
+
+=== Depth-Anything V2 Small on CV32E40P ===
+input 126x126, 81 patches, 82 tokens
+DAV2_SELFTEST c1bf94c1
+GEMM accelerator: 128 rows/pass, K<=2048
+  13 jobs (11 overlapped with CPU work), 12 kcycles, 7 kbeats (1.7 cycles/beat), 0 lost-response retries
+  beats: 0 k weights, 4 k A/acc in, 2 k results out, 0 k params, 0 k unattributed
+GEMM accelerator: self-test ok (130x64x6)
+GEMM accelerator: gather self-test ok (5x4x8, 3x3 pad 1)
+GEMM accelerator: tap-reuse self-test ok
+GEMM accelerator: gather-ReLU self-test ok
+GEMM accelerator: depthwise self-test ok (6x5x8, 3x3 pad 1)
+GEMM accelerator: gather-pitch self-test ok
+GEMM accelerator: add/ReLU self-test ok
+GEMM accelerator: lookup-table self-test ok
+GEMM accelerator: interpolating-table self-test ok
+GEMM accelerator: int16-input self-test ok
+GEMM accelerator: int16-weight self-test ok
+GEMM accelerator: weight-shift self-test ok
+GEMM accelerator: row-statistics self-test ok
+GEMM accelerator: row-sums self-test ok
+GEMM accelerator: LERP self-test ok
+GEMM accelerator: result-RAM self-test ok
+GEMM accelerator: attention result-RAM self-test ok
+GEMM accelerator: transposition self-test ok
+GEMM accelerator: LayerNorm self-test ok
+GEMM accelerator: range self-test ok
+GEMM accelerator: softmax self-test ok
+GEMM accelerator: HLERP self-test ok
+GEMM accelerator: VADD self-test ok
+GEMM accelerator: max-pooling self-test ok (5x6x8)
+GEMM accelerator: ReLU6 (RQ_CLAMP) self-test ok
+DDR3 calibration completed.
+microbench (cycles per iteration, 65536 iterations each):
+  alu (3 ops + loop)    9.0
+  32 alu ops unrolled   53.0 cycles, 50 instructions retired per iteration
+  mulh + add + loop     12.0
+  lw from BRAM          11.0
+  lw from DDR3, seq     7.1
+  lw from DDR3, stride  8.4
+  sw to DDR3, seq       9.2
+  lh + sh on BRAM       15.0
+DDR3 ready.
+DAV2_WAITING_FOR_WEIGHTS
+loading 0.72 MB of weights to 0x80000000 in 2 MB chunks ...
+    0.72/0.72 MB  0.371 MB/s  elapsed 0.0 min  eta 0.0 min
+weights loaded in 0.0 min (0.371 MB/s)
+blob header verified in DDR3 (167 tensors)
+graph build/yunet/graph.bin at 0x81d00000
+handshake flag at 0x0002b5b8 (BRAM)
+weights present (25137352 bytes expected)
+graph: 84 operations, input 320 x 320, 33600 outputs; the graph interpreter runs the model
+DAV2_READY
+weights accepted; device is serving frames
+
+=== frame 0: lena ===
+  image sent in 1.69 s
+frame 0: image scale bits 3d000000
+  [graph] t=199210 kcycles
+  [done] t=244077 kcycles
+profile: 44870 kcycles per frame
+  gemm (accelerator)        9524 kcycles   21.2 %
+  gemm (cpu)                   0 kcycles    0.0 %
+  requantise               19445 kcycles   43.3 %
+  attention                    0 kcycles    0.0 %
+  layernorm                    0 kcycles    0.0 %
+  gelu                         0 kcycles    0.0 %
+  add/relu                   277 kcycles    0.6 %
+  im2col                       0 kcycles    0.0 %
+  interpolate                  0 kcycles    0.0 %
+  other                    15622 kcycles   34.8 %
+detail:
+  ln stats                     0 kcycles
+  ln gamma/beta                0 kcycles
+  ln requant                   0 kcycles
+  rq range                   402 kcycles
+  rq params                   56 kcycles
+  att prep q,k                 0 kcycles
+  att prep v                   0 kcycles
+  att softmax                  0 kcycles
+  att normalise                0 kcycles
+  att wait                     0 kcycles
+  gelu table                   0 kcycles
+gemm/conv: 58 calls, 26 result RAM, 38 dpar, 46 requant on the block, 3390 k values through DDR3; kcycles: product and range 18920, requant 9469
+graph operations (code: count, kcycles): 1: 33, 20374; 8: 2, 277; 11: 4, 1540; 12: 6, 2060; 13: 20, 16544; 15: 11, 354; 20: 8, 3568;
+
+inference finished in 53946 kcycles = 1.078 s  (0.9276 FPS)
+arena peak 4061 KB
+GEMM accelerator: 128 rows/pass, K<=2048
+  3175 jobs (805 overlapped with CPU work), 28091 kcycles, 21125 kbeats (1.3 cycles/beat), 0 lost-response retries
+  beats: 222 k weights, 14411 k A/acc in, 5875 k results out, 76 k params, 539 k unattributed
+DAV2_RESULT_Q 33600 0x81f10000
+DAV2_RESULT_END
+  result read in 0.76 s
+saved build/dav2/fpga_depth.npy ((33600,), range -3.0185..6.1139)
+Waiting for openocd to finish...

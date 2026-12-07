@@ -19,6 +19,9 @@
 
 #include <stdio.h>
 #include <string.h>
+#ifndef __riscv
+#include <stdlib.h>
+#endif
 
 void dav2_attention(const dav2_tensor_t *qkv, const int16_t *cmax,
                     const int16_t *cmin, dav2_tensor_t *ctx);
@@ -147,6 +150,10 @@ int dav2_graph_run(int16_t *out_q, dav2_xf_t *out_scale)
     }
     const size_t scratch_mark = dav2_arena_mark();
     int producer = 0, background = 0;
+    /* cycles per operation code, printed after the frame */
+    static uint64_t op_cyc[DAV2_OP_COUNT];
+    static uint16_t op_cnt[DAV2_OP_COUNT];
+    for (int i = 0; i < DAV2_OP_COUNT; i++) { op_cyc[i] = 0; op_cnt[i] = 0; }
 
     for (uint32_t k = 0; k < h->n_ops; k++) {
         const dav2_graph_op_t *op = &g_ops[k];
@@ -157,11 +164,17 @@ int dav2_graph_run(int16_t *out_q, dav2_xf_t *out_scale)
 
         if (!producer && !background)
             dav2_arena_release(scratch_mark);
+        const uint64_t t_op = dav2_cycles();
 
         switch (op->code) {
         case DAV2_OP_CONV:
-            dav2_conv2d_into(T(op->in0), (int)p[0], (int)p[1], w0, (int)p[2], (int)p[3],
-                             (int)p[4], OPT(op->in1), (int)p[5], (int)p[6], T(op->out));
+            if (p[7])                       /* a channel range: c0 | nc << 16 */
+                dav2_conv2d_range(T(op->in0), (int)(p[7] & 0xffffu), (int)(p[7] >> 16),
+                                  (int)p[0], (int)p[1], w0, (int)p[2], (int)p[3], (int)p[4],
+                                  OPT(op->in1), (int)p[5], (int)p[6], T(op->out));
+            else
+                dav2_conv2d_into(T(op->in0), (int)p[0], (int)p[1], w0, (int)p[2], (int)p[3],
+                                 (int)p[4], OPT(op->in1), (int)p[5], (int)p[6], T(op->out));
             break;
         case DAV2_OP_CONV_T:
             dav2_conv_transpose_into(T(op->in0), (int)p[0], (int)p[1], w0, (int)p[3],
@@ -236,6 +249,7 @@ int dav2_graph_run(int16_t *out_q, dav2_xf_t *out_scale)
             }
             break;
         case DAV2_OP_INTERP:
+            dav2_interp_half = (int)p[5];
             if (p[4]) {
                 dav2_interp_begin(&g_interp, T(op->in0), (int)p[0], (int)p[1],
                                   (int)p[2], (int)p[3], T(op->out));
@@ -245,6 +259,7 @@ int dav2_graph_run(int16_t *out_q, dav2_xf_t *out_scale)
                 dav2_interpolate(T(op->in0), (int)p[0], (int)p[1], (int)p[2], (int)p[3],
                                  T(op->out));
             }
+            dav2_interp_half = 0;
             break;
         case DAV2_OP_SYNC:
             if (p[0] & 1u) {
@@ -269,7 +284,7 @@ int dav2_graph_run(int16_t *out_q, dav2_xf_t *out_scale)
             break;
         case DAV2_OP_CONV_G:
             dav2_conv_grouped(T(op->in0), (int)p[0], (int)p[1], w0, (int)p[2], (int)p[3],
-                              (int)p[4], (int)p[5], T(op->out));
+                              (int)p[4], (int)p[5], (int)p[6], T(op->out));
             break;
         case DAV2_OP_SLICE:
             dav2_slice(T(op->in0), (int)p[0], (int)p[1], (int)p[2], T(op->out));
@@ -320,6 +335,23 @@ int dav2_graph_run(int16_t *out_q, dav2_xf_t *out_scale)
             dav2_arena_release(frame_mark);
             return -1;
         }
+        if (op->code < DAV2_OP_COUNT) {
+            op_cyc[op->code] += dav2_cycles() - t_op;
+            op_cnt[op->code]++;
+        }
+#ifndef __riscv
+        /* host builds: DAV2_GRAPH_SUM=1 prints a checksum of every output,
+         * to find the first operation where two builds part */
+        if (getenv("DAV2_GRAPH_SUM") && op->out != DAV2_GRAPH_NONE) {
+            const dav2_tensor_t *o = T(op->out);
+            uint32_t h = 2166136261u;
+            for (long i = 0; i < (long)o->n * o->c; i++)
+                h = (h ^ (uint16_t)o->v[i]) * 16777619u;
+            printf("op %lu code %lu: %dx%d sum %08lx scale %ld,%ld\n", (unsigned long)k,
+                   (unsigned long)op->code, o->n, o->c, (unsigned long)h,
+                   (long)o->scale.m, (long)o->scale.sh);
+        }
+#endif
         if (dav2_arena_failed) {
             printf("graph: arena exhausted at operation %lu\n", (unsigned long)k);
             dav2_arena_release(frame_mark);
@@ -340,5 +372,20 @@ int dav2_graph_run(int16_t *out_q, dav2_xf_t *out_scale)
     dav2_arena_release(frame_mark);
     dav2_progress("done");
     dav2_prof_report(dav2_cycles() - t_frame);
+    {
+        extern uint64_t dav2_cv_prof[8];
+        printf("gemm/conv: %lu calls, %lu result RAM, %lu dpar, %lu requant on the block, "
+               "%lu k values through DDR3; kcycles: product and range %lu, requant %lu\n",
+               (unsigned long)dav2_cv_prof[0], (unsigned long)dav2_cv_prof[1],
+               (unsigned long)dav2_cv_prof[2], (unsigned long)dav2_cv_prof[3],
+               (unsigned long)(dav2_cv_prof[4] / 1000u), (unsigned long)(dav2_cv_prof[5] / 1000u),
+               (unsigned long)(dav2_cv_prof[6] / 1000u));
+        for (int i = 0; i < 8; i++) dav2_cv_prof[i] = 0;
+    }
+    printf("graph operations (code: count, kcycles):");
+    for (int i = 0; i < DAV2_OP_COUNT; i++)
+        if (op_cnt[i])
+            printf(" %d: %u, %lu;", i, (unsigned)op_cnt[i], (unsigned long)(op_cyc[i] / 1000u));
+    printf("\n");
     return 0;
 }

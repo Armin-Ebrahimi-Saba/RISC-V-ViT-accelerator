@@ -47,6 +47,7 @@ import random
 import re
 import struct
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -311,6 +312,12 @@ def verify_blob_sampled(ocd, blob_path, nsamp=300, seed=1):
     return bad
 
 
+def pad4(data):
+    """load_image writes whole 32-bit words: the last 1 to 3 bytes of a file
+    whose size is not a multiple of 4 are dropped. Zero bytes fill the word."""
+    return data + bytes(-len(data) % 4)
+
+
 def send_image(ocd, img_bytes, tmpdir):
     """Write one preprocessed image to IMAGE_ADDR.
 
@@ -321,7 +328,7 @@ def send_image(ocd, img_bytes, tmpdir):
     reads from, so no explicit invalidation is needed.
     """
     f = Path(tmpdir) / "frame.dav2img"
-    f.write_bytes(img_bytes)
+    f.write_bytes(pad4(img_bytes))
     ocd.cmd(f"load_image {{{f}}} 0x{IMAGE_ADDR:08x} bin")
 
 
@@ -506,6 +513,9 @@ def main():
     ap.add_argument("--camera", action="store_true",
                     help="run on the HDMI camera input and show the depth map on "
                          "the HDMI output, until Ctrl-C (student_hdmi.sv)")
+    ap.add_argument("--faces", type=int, default=0, metavar="PCT",
+                    help="with --camera and a YuNet graph: detect faces with a score "
+                         "threshold of PCT percent and show them on the HDMI output")
     ap.add_argument("--graph", help="a graph file from dav2_graph.py: the graph "
                     "interpreter runs the model instead of the fixed engine")
     ap.add_argument("--timeout", type=float, default=3600.0,
@@ -520,7 +530,9 @@ def main():
         if args.verify_sampled:
             verify_blob_sampled(ocd, args.blob)
         if args.graph:
-            ocd.cmd(f"load_image {{{Path(args.graph).resolve()}}} 0x{GRAPH_ADDR:08x} bin")
+            gf = Path(tempfile.mkdtemp()) / "graph.bin"
+            gf.write_bytes(pad4(Path(args.graph).read_bytes()))
+            ocd.cmd(f"load_image {{{gf}}} 0x{GRAPH_ADDR:08x} bin")
             print(f"graph {args.graph} at 0x{GRAPH_ADDR:08x}", flush=True)
         else:
             ocd.writeword(GRAPH_ADDR, 0)   # no graph of an earlier session
@@ -530,6 +542,11 @@ def main():
             cpu = symbol_address(Path(args.elf).resolve(), "dav2_cpu_only")
             ocd.writeword(cpu, 1)
             print(f"CPU only: dav2_cpu_only at 0x{cpu:08x} set", flush=True)
+        if args.faces:
+            # read by the camera loop (main.c, dav2_cam_faces)
+            fa = symbol_address(Path(args.elf).resolve(), "dav2_cam_faces")
+            ocd.writeword(fa, args.faces)
+            print(f"faces: score threshold {args.faces} %", flush=True)
         go = go_address(Path(args.elf).resolve())
         print(f"handshake flag at 0x{go:08x} (BRAM)", flush=True)
         ocd.writeword(go, GO_MAGIC)
@@ -568,7 +585,6 @@ def main():
                 raise SystemExit("no image given and build/dav2/demo.dav2img is missing")
             frames.append(("demo", demo.read_bytes()))
 
-        import tempfile
         with tempfile.TemporaryDirectory() as tmpdir:
             for k, (name, img) in enumerate(frames):
                 print(f"\n=== frame {k}: {name} ===", flush=True)

@@ -5,9 +5,9 @@
 // hangs off this module; the platform (CPU, crossbar, DDR3, debug module)
 // instantiates it once and gives it three bus connections:
 //
-//   tl_device_peri_*   a slow register window for peripherals (the LEDs)
+//   tl_device_peri_*   a slow register window for peripherals (unused)
 //   tl_device_fast_*   a 256 MB window at 0x2000_0000 for register blocks
-//                      that need low latency (the DMA and GEMM controls)
+//                      that need low latency (the GEMM and HDMI controls)
 //   tl_host_*          one master port into the crossbar, so student logic
 //                      can read and write memory on its own
 //
@@ -16,9 +16,9 @@
 // valid/ready handshake. A "device" answers requests; a "host" issues them.
 // This module is a device on two ports and a host on one.
 //
-// Two masters share the single host port -- the DMA engine and the GEMM
-// accelerator -- merged by a standard tlul_socket_m1. The fast device window
-// is split between their register blocks by address with a tlul_socket_1n.
+// The GEMM accelerator is the only master, so it drives the host port
+// directly. A tlul_socket_1n splits the fast device window by address
+// between the GEMM and HDMI register blocks.
 
 module student (
   input logic clk_i,
@@ -53,34 +53,34 @@ module student (
 
   assign irq_o         = '0;
 
-  student_rlight rlight_i (
+  // The peripheral window has no device. Every access gets an error response.
+  tlul_err_resp peri_err_i (
     .clk_i,
     .rst_ni,
-    .tl_o (tl_device_peri_o),
-    .tl_i (tl_device_peri_i),
-    .led_o(led)
+    .tl_h_i(tl_device_peri_i),
+    .tl_h_o(tl_device_peri_o)
   );
 
-  // The fast device window (0x2000_0000, 256 MB) is shared by two masters,
-  // each of which also drives a host port:
+  assign led = '0;
+
+  // The fast device window (0x2000_0000, 256 MB) holds two register blocks:
   //
-  //   0x2000_0000  student_dma
+  //   0x2000_0000  no device (error response)
   //   0x2001_0000  student_gemm   (int8 GEMM accelerator, see student_gemm.sv)
   //   0x2002_0000  student_hdmi   (camera in, monitor out, 128 KB, see student_hdmi.sv)
   //
-  // Requests are steered by address on the way down and merged by the
-  // standard TL-UL sockets on the way up.
+  // The addresses are unchanged from the earlier design with the DMA, so
+  // the software needs no change.
 
-  tlul_pkg::tl_h2d_t fast_h2d [3];
-  tlul_pkg::tl_d2h_t fast_d2h [3];
+  tlul_pkg::tl_h2d_t fast_h2d [2];
+  tlul_pkg::tl_d2h_t fast_d2h [2];
   logic [1:0]        fast_sel;
 
   always_comb begin
     unique case (tl_device_fast_i.a_address[27:16])
-      12'h000: fast_sel = 2'd0;   // student_dma
-      12'h001: fast_sel = 2'd1;   // student_gemm
-      12'h002, 12'h003: fast_sel = 2'd2;   // student_hdmi
-      default: fast_sel = 2'd3;   // out of range -> socket returns an error
+      12'h001: fast_sel = 2'd0;   // student_gemm
+      12'h002, 12'h003: fast_sel = 2'd1;   // student_hdmi
+      default: fast_sel = 2'd2;   // out of range -> socket returns an error
     endcase
   end
 
@@ -90,7 +90,7 @@ module student (
   // side of the socket cuts it, at the cost of one cycle each way on fast
   // window accesses -- which are register pokes, so the latency is irrelevant.
   tlul_socket_1n #(
-    .N(3),
+    .N(2),
     .HReqPass(1'b0),
     .HRspPass(1'b0)
   ) fast_split_i (
@@ -101,29 +101,6 @@ module student (
     .tl_d_o     (fast_h2d),
     .tl_d_i     (fast_d2h),
     .dev_select (fast_sel)
-  );
-
-  tlul_pkg::tl_h2d_t host_h2d [2];
-  tlul_pkg::tl_d2h_t host_d2h [2];
-
-  tlul_socket_m1 #(
-    .M(2)
-  ) host_merge_i (
-    .clk_i,
-    .rst_ni,
-    .tl_h_i (host_h2d),
-    .tl_h_o (host_d2h),
-    .tl_d_o (tl_host_o),
-    .tl_d_i (tl_host_i)
-  );
-
-  student_dma dma_i (
-    .clk_i,
-    .rst_ni,
-    .tl_o      (fast_d2h[0]),
-    .tl_i      (fast_h2d[0]),
-    .tl_host_o (host_h2d[0]),
-    .tl_host_i (host_d2h[0])
   );
 
   // NROWS(128): 128 activation rows per tile, 128 multipliers. The weight
@@ -146,10 +123,10 @@ module student (
   ) gemm_i (
     .clk_i,
     .rst_ni,
-    .tl_o      (fast_d2h[1]),
-    .tl_i      (fast_h2d[1]),
-    .tl_host_o (host_h2d[1]),
-    .tl_host_i (host_d2h[1])
+    .tl_o      (fast_d2h[0]),
+    .tl_i      (fast_h2d[0]),
+    .tl_host_o (tl_host_o),
+    .tl_host_i (tl_host_i)
   );
 
   // HDMI camera input and monitor output. The TMDS pins are buffered in
@@ -157,8 +134,8 @@ module student (
   student_hdmi hdmi_i (
     .clk_i,
     .rst_ni,
-    .tl_i        (fast_h2d[2]),
-    .tl_o        (fast_d2h[2]),
+    .tl_i        (fast_h2d[1]),
+    .tl_o        (fast_d2h[1]),
     .rx_clk_i    (userio_i.hdmi_rx_clk),
     .rx_i        (userio_i.hdmi_rx),
     .rx_scl_i    (userio_i.hdmi_rx_scl),

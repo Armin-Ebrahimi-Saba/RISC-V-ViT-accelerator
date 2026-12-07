@@ -142,13 +142,16 @@ class Graph:
 
     # -- operations ------------------------------------------------------
     def conv(self, x, h, w, name, k, stride=1, pad=0, relu=0, relu_in=0, res=None,
-             flags=0):
-        wi, m = self.qw(name, k * k * x.c)
+             flags=0, chan=None):
+        """chan = (c0, nc): only channels c0 .. c0 + nc - 1 of x"""
+        nc = x.c if chan is None else chan[1]
+        wi, m = self.qw(name, k * k * nc)
         oh, ow = (h + 2 * pad - k) // stride + 1, (w + 2 * pad - k) // stride + 1
         out = self.tensor(oh * ow, m, flags, name)
         if res is not None and (res.n, res.c) != (out.n, out.c):
             raise SystemExit(f"{name}: residual shape differs from the output")
-        self._op(OP_CONV, [x, res], out, w=[wi], p=[h, w, k, stride, pad, relu, relu_in])
+        rng = 0 if chan is None or tuple(chan) == (0, x.c) else chan[0] | (chan[1] << 16)
+        self._op(OP_CONV, [x, res], out, w=[wi], p=[h, w, k, stride, pad, relu, relu_in, rng])
         return out, oh, ow
 
     def conv_t(self, x, h, w, name, stride):
@@ -194,13 +197,13 @@ class Graph:
         self._op(OP_UNARY, [x], out, p=[fn])
         return out
 
-    def conv_g(self, x, h, w, name, k, stride, pad, groups):
+    def conv_g(self, x, h, w, name, k, stride, pad, groups, relu=0):
         if x.c % groups:
             raise SystemExit(f"{name}: {x.c} channels in {groups} groups")
         wi, m = self.qw(name, k * k * (x.c // groups))
         oh, ow = (h + 2 * pad - k) // stride + 1, (w + 2 * pad - k) // stride + 1
         out = self.tensor(oh * ow, m, 0, name)
-        self._op(OP_CONV_G, [x], out, w=[wi], p=[h, w, k, stride, pad, groups])
+        self._op(OP_CONV_G, [x], out, w=[wi], p=[h, w, k, stride, pad, groups, relu])
         return out, oh, ow
 
     def slice(self, x, axis, start, length, name="slice"):
@@ -270,9 +273,9 @@ class Graph:
         self._op(OP_ADD, [a, b], out, p=[1 if producer else 0, step])
         return out
 
-    def interp(self, x, h, w, oh, ow, producer=False):
+    def interp(self, x, h, w, oh, ow, producer=False, half=False):
         out = self.tensor(oh * ow, x.c, 0, "interp")
-        self._op(OP_INTERP, [x], out, p=[h, w, oh, ow, 1 if producer else 0])
+        self._op(OP_INTERP, [x], out, p=[h, w, oh, ow, 1 if producer else 0, 1 if half else 0])
         return out
 
     def sync(self, producer=False, background=False):

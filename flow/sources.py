@@ -41,7 +41,7 @@ class Sources(Block):
             'INIT_MEM_FILE':swinit.mem,
         }
         
-        r.include_dirs = [self.src_dir/"rtl/inc"]
+        r.include_dirs = [self.src_dir/"rtl/inc", self.src_dir/"rtl/student"]
         
         r.xcis = []
         

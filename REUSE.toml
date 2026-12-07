@@ -36,8 +36,6 @@ path = [
     "docs/make.bat",
     "src/design/ip/design.txt",
     "src/design/ip/mig_a.prj",
-    "src/design/wave/student_rlight_tb.do",
-    "src/design/wave/student_rlight_tb.xsim.wcfg",
     "src/design/wave/system_tb.do",
     "src/design/wave/system_tb.xsim.wcfg",
 ]
